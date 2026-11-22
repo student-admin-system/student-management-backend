@@ -23,16 +23,35 @@ const app = express();
 app.use(helmet());
 
 // CORS Configuration - Restrict to allowed origins
-const allowedOrigins = process.env.ALLOWED_ORIGINS
-  ? process.env.ALLOWED_ORIGINS.split(',').map((o) => o.trim())
-  : ['http://localhost:3000', 'http://127.0.0.1:3000'];
+const defaultOrigins = ['http://localhost:3000', 'http://127.0.0.1:3000'];
+
+const configuredOrigins: string[] = [];
+
+if (process.env.ALLOWED_ORIGINS) {
+  process.env.ALLOWED_ORIGINS.split(',').forEach((o) => {
+    const trimmed = o.trim().replace(/\/+$/, '');
+    if (trimmed) configuredOrigins.push(trimmed);
+  });
+}
+
+if (process.env.FRONTEND_URL) {
+  const trimmed = process.env.FRONTEND_URL.trim().replace(/\/+$/, '');
+  if (trimmed && !configuredOrigins.includes(trimmed)) {
+    configuredOrigins.push(trimmed);
+  }
+}
+
+const allowedOrigins = configuredOrigins.length > 0
+  ? [...new Set([...configuredOrigins, ...defaultOrigins])]
+  : defaultOrigins;
 
 app.use(
   cors({
     origin: (origin, callback) => {
       // Allow requests with no origin (e.g. mobile apps, curl, server-to-server)
       if (!origin) return callback(null, true);
-      if (allowedOrigins.indexOf(origin) !== -1 || process.env.NODE_ENV !== 'production') {
+      const normalized = origin.replace(/\/+$/, '');
+      if (allowedOrigins.includes(normalized) || process.env.NODE_ENV !== 'production') {
         return callback(null, true);
       }
       return callback(new AppError(403, 'CORS_ERROR', 'Not allowed by CORS'));
@@ -40,20 +59,30 @@ app.use(
     credentials: true,
     methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],
+    optionsSuccessStatus: 200,
   })
 );
 
 app.use(express.json());
 
+// Health check endpoints
+app.get(['/health', '/api/health'], (_req, res) => {
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // Root endpoint for status / info
-app.get('/', (_req, res) => {
+app.get(['/', '/api'], (_req, res) => {
+  const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
   res.json({
     status: 'online',
     name: 'Student Management System API',
     version: '1.0.0',
     endpoints: '/api',
-    frontendUrl: 'http://localhost:3000',
-    message: 'Backend API is running. Access the user interface at http://localhost:3000',
+    frontendUrl,
+    message: `Backend API is running. Access the user interface at ${frontendUrl}`,
   });
 });
 

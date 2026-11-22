@@ -4,6 +4,7 @@ import net from 'net';
 import fs from 'fs';
 import path from 'path';
 import { config } from './config';
+import app from './app';
 
 const PG_PORT = 54332;
 const PID_FILE = path.resolve(__dirname, '../data/db/postmaster.pid');
@@ -97,30 +98,35 @@ async function main() {
     console.warn('Seed warning:', seedErr);
   }
 
-  // Import app after migrations so Prisma client is ready
-  const { default: app } = await import('./app');
+  // Guard server listen so it only runs when NOT on Vercel
+  if (!process.env.VERCEL) {
+    const server = app.listen(config.port, () => {
+      console.log(`Server running on http://localhost:${config.port}`);
+    });
 
-  const server = app.listen(config.port, () => {
-    console.log(`Server running on http://localhost:${config.port}`);
-  });
+    // Graceful shutdown
+    const shutdown = async () => {
+      console.log('\nShutting down...');
+      server.close();
+      try {
+        await pg.stop();
+      } catch {
+        // Ignore errors on shutdown
+      }
+      process.exit(0);
+    };
 
-  // Graceful shutdown
-  const shutdown = async () => {
-    console.log('\nShutting down...');
-    server.close();
-    try {
-      await pg.stop();
-    } catch {
-      // Ignore errors on shutdown
-    }
-    process.exit(0);
-  };
-
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+  }
 }
 
-main().catch((err) => {
-  console.error('Failed to start:', err);
-  process.exit(1);
-});
+// Guard entry point execution on Vercel Serverless
+if (!process.env.VERCEL) {
+  main().catch((err) => {
+    console.error('Failed to start:', err);
+    process.exit(1);
+  });
+}
+
+export default app;
