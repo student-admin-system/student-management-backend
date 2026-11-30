@@ -19,13 +19,15 @@ router.get('/statement/:studentId', async (req, res, next) => {
   }
 });
 
-// GET /api/reports/debtors (Admin only - PERM-15, D1)
+// GET /api/reports/debtors (Admin + Assistant)
 router.get('/debtors', requireAdminOrAssistant, async (req, res, next) => {
   try {
     const authReq = req as AuthenticatedRequest;
     const list = await reportService.getDebtorsList({
       subjectId: req.query.subjectId as string | undefined,
       levelId: req.query.levelId as string | undefined,
+      page: req.query.page as string | undefined,
+      pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
     }, authReq.user!.role);
     res.json(list);
   } catch (error) {
@@ -36,7 +38,14 @@ router.get('/debtors', requireAdminOrAssistant, async (req, res, next) => {
 // GET /api/reports/attendance/student/:studentId (Admin + Assistant - FR-RPT-03)
 router.get('/attendance/student/:studentId', async (req, res, next) => {
   try {
-    const report = await reportService.getStudentAttendanceReport(req.params.studentId as string);
+    const report = await reportService.getStudentAttendanceReport(
+      req.params.studentId as string,
+      {
+        month: req.query.month as string | undefined,
+        page: req.query.page as string | undefined,
+        pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
+      }
+    );
     res.json(report);
   } catch (error) {
     next(error);
@@ -47,7 +56,14 @@ router.get('/attendance/student/:studentId', async (req, res, next) => {
 router.get('/attendance', async (req, res, next) => {
   try {
     if (req.query.studentId) {
-      const report = await reportService.getStudentAttendanceReport(req.query.studentId as string);
+      const report = await reportService.getStudentAttendanceReport(
+        req.query.studentId as string,
+        {
+          month: req.query.month as string | undefined,
+          page: req.query.page as string | undefined,
+          pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
+        }
+      );
       return res.json(report);
     }
     const levelId = req.query.levelId as string;

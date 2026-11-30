@@ -41,7 +41,14 @@ router.get('/lesson', async (req, res, next) => {
 // GET /api/attendance/student/:studentId — Student Attendance Report (FR-RPT-03 in v2.0)
 router.get('/student/:studentId', async (req, res, next) => {
   try {
-    const result = await attendanceService.getStudentAttendanceReport(req.params.studentId as string);
+    const result = await attendanceService.getStudentAttendanceReport(
+      req.params.studentId as string,
+      {
+        month: req.query.month as string | undefined,
+        page: req.query.page as string | undefined,
+        pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
+      }
+    );
     res.json(result);
   } catch (error) {
     next(error);

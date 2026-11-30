@@ -309,7 +309,8 @@ describe('Security, Authentication, and RBAC Audit Test Suite', () => {
         .get('/api/reports/debtors')
         .set('Authorization', `Bearer ${assistantToken}`);
       expect(res.status).toBe(200);
-      expect(Array.isArray(res.body)).toBe(true);
+      expect(Array.isArray(res.body.data)).toBe(true);
+      expect(typeof res.body.total).toBe('number');
     });
 
     it('blocks Assistant from viewing financial summary (GET /api/reports/financial) with 403', async () => {

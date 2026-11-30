@@ -5,6 +5,7 @@ import { getLessonAttendance, getStudentAttendanceReport } from './attendanceSer
 import { getUnconfirmedBillingList } from './billingService';
 import { ChargeStatus, Prisma, Role } from '@prisma/client';
 import { getCurrentMonth, isMonthValid, getCairoDayBounds } from '../utils/date';
+import { buildPaginatedResponse, parsePagination } from '../utils/pagination';
 
 export { getStudentAttendanceReport };
 
@@ -20,12 +21,21 @@ export async function getStudentStatement(studentId: string) {
  * Filter by subjectId and levelId
  */
 export async function getDebtorsList(
-  filters: { subjectId?: string; levelId?: string } | undefined,
+  filters: {
+    subjectId?: string;
+    levelId?: string;
+    page?: string | number;
+    pageSize?: string | number;
+  } | undefined,
   requestingRole: Role
 ) {
   if (requestingRole !== Role.ADMIN && requestingRole !== Role.ASSISTANT) {
     throw new AppError(403, 'FORBIDDEN', 'Admin or Assistant access required');
   }
+  const { page, pageSize } = parsePagination({
+    page: filters?.page,
+    pageSize: filters?.pageSize,
+  });
 
   // Find all unpaid charges
   const whereStudent: Prisma.StudentWhereInput = {
@@ -66,28 +76,40 @@ export async function getDebtorsList(
     whereStudent.id = { in: rows.map((r) => r.studentId) };
   }
 
-  const students = await prisma.student.findMany({
-    where: whereStudent,
-    include: {
-      combinationHistories: {
-        where: { month: { lte: currentMonth } },
-        orderBy: { month: 'desc' },
-        take: 1,
-        include: {
-          level: {
-            include: { subject: true },
+  const [total, students, totalOutstanding] = await Promise.all([
+    prisma.student.count({ where: whereStudent }),
+    prisma.student.findMany({
+      where: whereStudent,
+      include: {
+        combinationHistories: {
+          where: { month: { lte: currentMonth } },
+          orderBy: { month: 'desc' },
+          take: 1,
+          include: {
+            level: {
+              include: { subject: true },
+            },
           },
         },
+        charges: {
+          where: { status: ChargeStatus.UNPAID },
+          orderBy: { billedMonth: 'asc' },
+        },
       },
-      charges: {
-        where: { status: ChargeStatus.UNPAID },
-        orderBy: { billedMonth: 'asc' },
+      orderBy: { studentNumber: 'asc' },
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
+    prisma.charge.aggregate({
+      where: {
+        status: ChargeStatus.UNPAID,
+        student: { is: whereStudent },
       },
-    },
-    orderBy: { studentNumber: 'asc' },
-  });
+      _sum: { amount: true },
+    }),
+  ]);
 
-  return students.map((s) => {
+  const data = students.map((s) => {
     const combo = s.combinationHistories[0];
     const totalUnpaid = s.charges.reduce(
       (sum, c) => sum.add(c.amount),
@@ -114,6 +136,11 @@ export async function getDebtorsList(
       })),
     };
   });
+
+  return {
+    ...buildPaginatedResponse(data, total, { page, pageSize }),
+    totalOutstanding: totalOutstanding._sum.amount?.toString() ?? '0',
+  };
 }
 
 /**
