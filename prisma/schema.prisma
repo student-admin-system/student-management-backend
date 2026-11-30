@@ -64,6 +64,7 @@ model Subject {
   updatedAt DateTime @updatedAt
 
   levels    Level[]
+  exams     Exam[]
 
   @@map("subjects")
 }
@@ -80,6 +81,7 @@ model Level {
   fees      Fee[]
   lessons   Lesson[]
   combinationHistories StudentCombinationHistory[]
+  exams     Exam[]
 
   @@unique([subjectId, name])
   @@map("levels")
@@ -123,6 +125,7 @@ model Student {
   charges              Charge[]
   payments             Payment[]
   paymentGroups        PaymentGroup[]
+  examResults     ExamResult[]
 
   @@index([normalizedName])
   @@map("students")
@@ -166,6 +169,42 @@ model Lesson {
 
   @@unique([levelId, date]) // BR-15: At most one lesson per combination per date
   @@map("lessons")
+}
+
+model Exam {
+  id        String   @id @default(uuid())
+  subjectId String
+  levelId   String
+  title     String
+  date      String   // Format: YYYY-MM-DD in Cairo time
+  month     String   // Format: YYYY-MM, derived from date
+  maxScore  Decimal  @db.Decimal(10, 2)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  subject   Subject       @relation(fields: [subjectId], references: [id], onDelete: Restrict)
+  level     Level         @relation(fields: [levelId], references: [id], onDelete: Restrict)
+  results   ExamResult[]
+
+  @@index([subjectId, levelId, month])
+  @@index([month, date])
+  @@map("exams")
+}
+
+model ExamResult {
+  id        String   @id @default(uuid())
+  examId    String
+  studentId String
+  score     Decimal  @db.Decimal(10, 2)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  exam      Exam    @relation(fields: [examId], references: [id], onDelete: Cascade)
+  student   Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([examId, studentId])
+  @@index([studentId])
+  @@map("exam_results")
 }
 
 model Attendance {

@@ -1,0 +1,128 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import request from 'supertest';
+import app from '../app';
+import prisma from '../prisma';
+import { getCairoToday, getCurrentMonth } from '../utils/date';
+import { getParentInquiry, normalizePhone } from './parentInquiryService';
+
+describe('Parent inquiry by phone', () => {
+  const suffix = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+  let subjectId = '';
+  let levelId = '';
+  let studentId = '';
+  let examId = '';
+  let lessonId = '';
+  const phone = '+20 (10) 1234-5678';
+
+  beforeAll(async () => {
+    const subject = await prisma.subject.create({
+      data: { name: `Parent Inquiry Subject ${suffix}` },
+    });
+    subjectId = subject.id;
+
+    const level = await prisma.level.create({
+      data: { subjectId, name: `Parent Inquiry Level ${suffix}` },
+    });
+    levelId = level.id;
+
+    const student = await prisma.student.create({
+      data: {
+        fullName: `Parent Inquiry Student ${suffix}`,
+        enrollmentDate: '2020-01-01',
+        guardianPhone: phone,
+        statusHistories: {
+          create: { status: 'ACTIVE', effectiveDate: '2020-01-01' },
+        },
+        combinationHistories: {
+          create: { levelId, month: '2020-01' },
+        },
+        billingStates: {
+          create: { month: getCurrentMonth(), method: 'SUBSCRIPTION', isConfirmed: true },
+        },
+        charges: {
+          create: {
+            billedMonth: getCurrentMonth(),
+            type: 'SUBSCRIPTION',
+            amount: 250,
+            source: 'MONTHLY_CONFIRMATION',
+            status: 'UNPAID',
+          },
+        },
+      },
+    });
+    studentId = student.id;
+
+    const lesson = await prisma.lesson.create({
+      data: { levelId, date: getCairoToday() },
+    });
+    lessonId = lesson.id;
+
+    const exam = await prisma.exam.create({
+      data: {
+        subjectId,
+        levelId,
+        title: 'اختبار استعلام ولي الأمر',
+        date: getCairoToday(),
+        month: getCurrentMonth(),
+        maxScore: 100,
+      },
+    });
+    examId = exam.id;
+  });
+
+  afterAll(async () => {
+    if (examId) await prisma.exam.deleteMany({ where: { id: examId } });
+    if (lessonId) await prisma.lesson.deleteMany({ where: { id: lessonId } });
+    if (studentId) await prisma.student.deleteMany({ where: { id: studentId } });
+    if (levelId) await prisma.level.deleteMany({ where: { id: levelId } });
+    if (subjectId) await prisma.subject.deleteMany({ where: { id: subjectId } });
+    await prisma.$disconnect();
+  });
+
+  it('normalizes Arabic digits and punctuation in phone input', () => {
+    expect(normalizePhone(' +٢٠ (١٠) ١٢٣٤-٥٦٧٨ ')).toBe('201012345678');
+  });
+
+  it('returns clear errors for a missing or unmatched phone number', async () => {
+    await expect(getParentInquiry('')).rejects.toMatchObject({
+      statusCode: 400,
+      message: 'يرجى إدخال رقم هاتف صحيح من 7 إلى 15 رقماً',
+    });
+    await expect(getParentInquiry('0000000')).rejects.toMatchObject({
+      statusCode: 404,
+      message: 'لم نعثر على بيانات مرتبطة برقم الهاتف المدخل',
+    });
+  });
+
+  it('returns monthly enrollment, attendance, billing, and absent exam details', async () => {
+    const result = await getParentInquiry('+٢٠ (١٠) ١٢٣٤-٥٦٧٨', getCurrentMonth());
+
+    expect(result.students).toHaveLength(1);
+    expect(result.students[0]).toMatchObject({
+      student: { id: studentId },
+      enrollments: [{ subject: { id: subjectId }, level: { id: levelId } }],
+      attendance: { attendedCount: 0, absentCount: 1 },
+      billing: {
+        method: 'SUBSCRIPTION',
+        isConfirmed: true,
+        dueAmount: '250',
+      },
+      exams: [
+        expect.objectContaining({
+          id: examId,
+          status: 'ABSENT',
+          score: null,
+        }),
+      ],
+    });
+  });
+
+  it('allows the parent inquiry endpoint without an authentication token', async () => {
+    const response = await request(app)
+      .post('/api/parent-inquiry')
+      .send({ phone, month: getCurrentMonth() });
+
+    expect(response.status).toBe(200);
+    expect(response.body.students).toHaveLength(1);
+  });
+});
