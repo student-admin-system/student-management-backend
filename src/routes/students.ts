@@ -35,10 +35,6 @@ const changeStatusSchema = z.object({
   status: z.nativeEnum(StudentStatus),
 });
 
-const changeCombinationSchema = z.object({
-  levelId: z.string().uuid('Invalid level ID'),
-});
-
 // GET /api/students - Search / List
 router.get('/', async (req, res, next) => {
   try {
@@ -103,17 +99,6 @@ router.patch('/:id/status', requireAdmin, validateBody(changeStatusSchema), asyn
     const authReq = req as AuthenticatedRequest;
     const updated = await studentService.changeStudentStatus(req.params.id as string, req.body.status, authReq.user!.id);
     res.json(updated);
-  } catch (error) {
-    next(error);
-  }
-});
-
-// PATCH /api/students/:id/combination - Change combination (Admin only)
-router.patch('/:id/combination', requireAdmin, validateBody(changeCombinationSchema), async (req, res, next) => {
-  try {
-    const authReq = req as AuthenticatedRequest;
-    const result = await studentService.changeStudentCombination(req.params.id as string, req.body.levelId, authReq.user!.id);
-    res.json(result);
   } catch (error) {
     next(error);
   }

@@ -5,7 +5,6 @@ import {
   getCairoToday,
   getCurrentMonth,
   getMonthFromDate,
-  getPreviousMonth,
 } from '../utils/date';
 import { parsePagination, buildPaginatedResponse } from '../utils/pagination';
 import { PaginationParams, PaginatedResponse } from '../types';
@@ -597,89 +596,6 @@ export async function changeStudentStatus(
   });
 
   return prisma.student.findUnique({ where: { id } });
-}
-
-// ---------------------------------------------------------------------------
-// changeStudentCombination
-// ---------------------------------------------------------------------------
-
-export async function changeStudentCombination(
-  id: string,
-  newLevelId: string,
-  _userId: string
-) {
-  const student = await prisma.student.findUnique({ where: { id } });
-  if (!student) {
-    throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
-  }
-
-  // Validate new level
-  const level = await prisma.level.findUnique({
-    where: { id: newLevelId },
-    include: { subject: true },
-  });
-  if (!level) {
-    throw new AppError(404, 'LEVEL_NOT_FOUND', 'Level not found');
-  }
-  if (!level.isActive) {
-    throw new AppError(400, 'LEVEL_INACTIVE', 'Level is not active');
-  }
-
-  const currentMonth = getCurrentMonth();
-
-  // BR-14: Check for non-voided attendance or charges in current month
-  const [attendanceCount, chargeCount] = await Promise.all([
-    prisma.attendance.count({
-      where: {
-        studentId: id,
-        isVoided: false,
-        lesson: {
-          date: { startsWith: currentMonth },
-        },
-      },
-    }),
-    prisma.charge.count({
-      where: {
-        studentId: id,
-        billedMonth: currentMonth,
-        status: { notIn: ['VOIDED'] },
-      },
-    }),
-  ]);
-
-  const hasActivity = attendanceCount > 0 || chargeCount > 0;
-  const effectiveMonth = hasActivity ? getNextMonth(currentMonth) : currentMonth;
-
-  // Create or update combination history for the effective month
-  await prisma.studentCombinationHistory.upsert({
-    where: {
-      studentId_month: { studentId: id, month: effectiveMonth },
-    },
-    update: { levelId: newLevelId },
-    create: {
-      studentId: id,
-      levelId: newLevelId,
-      month: effectiveMonth,
-    },
-  });
-
-  return {
-    effectiveMonth,
-    deferred: hasActivity,
-    level: `${level.subject.name} - ${level.name}`,
-  };
-}
-
-/** Compute the next month from YYYY-MM. */
-function getNextMonth(month: string): string {
-  const [yearStr, monthStr] = month.split('-');
-  let y = parseInt(yearStr, 10);
-  let m = parseInt(monthStr, 10) + 1;
-  if (m > 12) {
-    m = 1;
-    y += 1;
-  }
-  return `${y}-${String(m).padStart(2, '0')}`;
 }
 
 // ---------------------------------------------------------------------------
