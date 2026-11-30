@@ -12,6 +12,8 @@ describe('Security, Authentication, and RBAC Audit Test Suite', () => {
   let disabledAssistantToken: string;
   let testAssistantId: string;
   let disabledAssistantId: string;
+  let testWaiveStudentId: string;
+  let testWaiveChargeId: string;
 
   beforeAll(async () => {
     // 1. Ensure admin exists with strong password
@@ -74,6 +76,24 @@ describe('Security, Authentication, and RBAC Audit Test Suite', () => {
       config.jwt.secret,
       { expiresIn: '1h' }
     );
+
+    const waiverTestStudent = await prisma.student.create({
+      data: {
+        fullName: `Waiver Access Test ${Date.now()}`,
+        enrollmentDate: '2020-01-01',
+      },
+    });
+    testWaiveStudentId = waiverTestStudent.id;
+    const waiverTestCharge = await prisma.charge.create({
+      data: {
+        studentId: waiverTestStudent.id,
+        billedMonth: '2026-11',
+        type: 'SUBSCRIPTION',
+        amount: 10,
+        source: 'MONTHLY_CONFIRMATION',
+      },
+    });
+    testWaiveChargeId = waiverTestCharge.id;
   });
 
   afterAll(async () => {
@@ -83,6 +103,9 @@ describe('Security, Authentication, and RBAC Audit Test Suite', () => {
         username: { in: ['test_assistant_sec', 'disabled_assistant_sec'] },
       },
     });
+    if (testWaiveStudentId) {
+      await prisma.student.deleteMany({ where: { id: testWaiveStudentId } });
+    }
     await prisma.$disconnect();
   });
 
@@ -253,12 +276,24 @@ describe('Security, Authentication, and RBAC Audit Test Suite', () => {
       expect(res.body.error?.code).toBe('FORBIDDEN');
     });
 
-    it('blocks Assistant from waiving charges (POST /api/charges/:id/waive) with 403', async () => {
+    it('allows Assistant to waive an unpaid charge (POST /api/charges/:id/waive)', async () => {
       const res = await request(app)
-        .post('/api/charges/00000000-0000-0000-0000-000000000000/waive')
+        .post(`/api/charges/${testWaiveChargeId}/waive`)
         .set('Authorization', `Bearer ${assistantToken}`);
-      expect(res.status).toBe(403);
-      expect(res.body.error?.code).toBe('FORBIDDEN');
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe('WAIVED');
+    });
+
+    it('allows Assistant to reach monthly billing method validation', async () => {
+      const res = await request(app)
+        .patch('/api/billing/method')
+        .set('Authorization', `Bearer ${assistantToken}`)
+        .send({
+          studentId: '00000000-0000-0000-0000-000000000000',
+          method: 'SUBSCRIPTION',
+        });
+      expect(res.status).toBe(404);
+      expect(res.body.error?.code).toBe('STUDENT_NOT_FOUND');
     });
 
     it('blocks Assistant from voiding payment groups (POST /api/payments/:id/void) with 403', async () => {
@@ -269,12 +304,12 @@ describe('Security, Authentication, and RBAC Audit Test Suite', () => {
       expect(res.body.error?.code).toBe('FORBIDDEN');
     });
 
-    it('blocks Assistant from viewing debtors list (GET /api/reports/debtors) with 403', async () => {
+    it('allows Assistant to view the debtors list (GET /api/reports/debtors)', async () => {
       const res = await request(app)
         .get('/api/reports/debtors')
         .set('Authorization', `Bearer ${assistantToken}`);
-      expect(res.status).toBe(403);
-      expect(res.body.error?.code).toBe('FORBIDDEN');
+      expect(res.status).toBe(200);
+      expect(Array.isArray(res.body)).toBe(true);
     });
 
     it('blocks Assistant from viewing financial summary (GET /api/reports/financial) with 403', async () => {

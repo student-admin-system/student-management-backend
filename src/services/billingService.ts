@@ -7,7 +7,14 @@ import {
   isMonthValid,
 } from '../utils/date';
 import { getEffectiveFee } from './feeService';
-import { BillingMethod, ChargeSource, ChargeType, Prisma, StudentStatus } from '@prisma/client';
+import {
+  BillingMethod,
+  ChargeSource,
+  ChargeStatus,
+  ChargeType,
+  Prisma,
+  StudentStatus,
+} from '@prisma/client';
 
 export interface StudentBillingSelectionItem {
   studentId: string;
@@ -38,6 +45,7 @@ export async function getBillingSelectionList(month: string): Promise<StudentBil
   const students = await prisma.student.findMany({
     where: {
       status: StudentStatus.ACTIVE,
+      deletedAt: null,
       enrollmentDate: {
         not: {
           startsWith: month,
@@ -110,6 +118,170 @@ export async function getUnconfirmedBillingList(month: string) {
   return selectionList.filter((item) => !item.isConfirmed);
 }
 
+async function applyCurrentMonthBillingMethod(
+  tx: Prisma.TransactionClient,
+  studentId: string,
+  month: string,
+  method: BillingMethod,
+  subscriptionFee: Prisma.Decimal,
+  perLessonFee: Prisma.Decimal
+) {
+  const activeCharges = await tx.charge.findMany({
+    where: {
+      studentId,
+      billedMonth: month,
+      status: { not: 'VOIDED' },
+    },
+    include: {
+      payments: {
+        where: { isVoided: false },
+        select: { id: true, paymentGroupId: true },
+      },
+    },
+  });
+  const subscriptionCharges = activeCharges.filter((charge) => charge.type === ChargeType.SUBSCRIPTION);
+
+  if (method === BillingMethod.SUBSCRIPTION) {
+    if (
+      subscriptionCharges.some(
+        (charge) => charge.status === ChargeStatus.PAID || charge.payments.length > 0
+      )
+    ) {
+      throw new AppError(
+        400,
+        'CHARGE_ALREADY_PAID',
+        'لا يمكن تغيير الطريقة إلى الاشتراك الشهري لوجود اشتراك مسدد بالفعل لهذا الشهر'
+      );
+    }
+
+    const perLessonCharges = activeCharges.filter((charge) => charge.type === ChargeType.PER_LESSON);
+    const perLessonChargeIds = perLessonCharges.map((charge) => charge.id);
+    const paymentsToDelete =
+      perLessonChargeIds.length > 0
+        ? await tx.payment.findMany({
+            where: { chargeId: { in: perLessonChargeIds }, isVoided: false },
+            select: { id: true, paymentGroupId: true },
+          })
+        : [];
+    const groupIds = [...new Set(paymentsToDelete.map((payment) => payment.paymentGroupId))];
+
+    if (paymentsToDelete.length > 0) {
+      await tx.payment.deleteMany({
+        where: { id: { in: paymentsToDelete.map((payment) => payment.id) } },
+      });
+    }
+
+    for (const paymentGroupId of groupIds) {
+      const remainingPayments = await tx.payment.findMany({
+        where: { paymentGroupId, isVoided: false },
+        select: { amount: true },
+      });
+      if (remainingPayments.length === 0) {
+        await tx.paymentGroup.delete({ where: { id: paymentGroupId } });
+      } else {
+        const totalAmount = remainingPayments.reduce(
+          (sum, payment) => sum.add(payment.amount),
+          new Prisma.Decimal(0)
+        );
+        await tx.paymentGroup.update({
+          where: { id: paymentGroupId },
+          data: { totalAmount },
+        });
+      }
+    }
+
+    if (perLessonChargeIds.length > 0) {
+      await tx.charge.updateMany({
+        where: { id: { in: perLessonChargeIds } },
+        data: { status: ChargeStatus.VOIDED, voidedAt: new Date() },
+      });
+    }
+
+    const existingUnpaidSubscription = subscriptionCharges.find(
+      (charge) => charge.status === ChargeStatus.UNPAID
+    );
+    if (existingUnpaidSubscription) {
+      await tx.charge.update({
+        where: { id: existingUnpaidSubscription.id },
+        data: {
+          amount: subscriptionFee,
+          status: ChargeStatus.UNPAID,
+          waivedAt: null,
+        },
+      });
+    }
+    const duplicateSubscriptionIds = subscriptionCharges
+      .filter((charge) => charge.id !== existingUnpaidSubscription?.id)
+      .map((charge) => charge.id);
+    if (duplicateSubscriptionIds.length > 0) {
+      await tx.charge.updateMany({
+        where: { id: { in: duplicateSubscriptionIds } },
+        data: { status: ChargeStatus.VOIDED, voidedAt: new Date() },
+      });
+    }
+    if (!existingUnpaidSubscription) {
+      await tx.charge.create({
+        data: {
+          studentId,
+          billedMonth: month,
+          type: ChargeType.SUBSCRIPTION,
+          amount: subscriptionFee,
+          source: ChargeSource.MONTHLY_CONFIRMATION,
+          status: ChargeStatus.UNPAID,
+        },
+      });
+    }
+  } else {
+    if (
+      subscriptionCharges.some(
+        (charge) => charge.status === ChargeStatus.PAID || charge.payments.length > 0
+      )
+    ) {
+      throw new AppError(
+        400,
+        'CHARGE_ALREADY_PAID',
+        'لا يمكن تغيير الطريقة إلى نظام الحصة لوجود اشتراك مسدد لهذا الشهر'
+      );
+    }
+
+    if (subscriptionCharges.length > 0) {
+      await tx.charge.updateMany({
+        where: { id: { in: subscriptionCharges.map((charge) => charge.id) } },
+        data: { status: ChargeStatus.VOIDED, voidedAt: new Date() },
+      });
+    }
+
+    const attendances = await tx.attendance.findMany({
+      where: {
+        studentId,
+        isVoided: false,
+        lesson: { date: { startsWith: month } },
+        charges: { none: { status: { not: ChargeStatus.VOIDED } } },
+      },
+      select: { id: true },
+    });
+    for (const attendance of attendances) {
+      await tx.charge.create({
+        data: {
+          studentId,
+          billedMonth: month,
+          type: ChargeType.PER_LESSON,
+          amount: perLessonFee,
+          source: ChargeSource.ATTENDANCE,
+          attendanceId: attendance.id,
+          status: ChargeStatus.UNPAID,
+        },
+      });
+    }
+  }
+
+  await tx.monthlyBillingState.upsert({
+    where: { studentId_month: { studentId, month } },
+    update: { method, isConfirmed: true, confirmedAt: new Date() },
+    create: { studentId, month, method, isConfirmed: true, confirmedAt: new Date() },
+  });
+}
+
 /**
  * Confirm monthly billing for one or multiple students (BR-02, BR-04, BR-10, BR-25).
  */
@@ -130,7 +302,7 @@ export async function confirmMonthlyBilling(
   const results = [];
 
   for (const item of confirmations) {
-    const student = await prisma.student.findUnique({
+    const student = await prisma.student.findFirst({
       where: { id: item.studentId },
       include: {
         combinationHistories: {
@@ -141,7 +313,7 @@ export async function confirmMonthlyBilling(
       },
     });
 
-    if (!student) {
+    if (!student || student.deletedAt) {
       throw new AppError(404, 'STUDENT_NOT_FOUND', `Student ${item.studentId} not found`);
     }
 
@@ -155,6 +327,18 @@ export async function confirmMonthlyBilling(
     const perLessonFee = fee?.perLessonFee ?? new Prisma.Decimal(0);
 
     await prisma.$transaction(async (tx) => {
+      if (month === currentMonth) {
+        await applyCurrentMonthBillingMethod(
+          tx,
+          item.studentId,
+          month,
+          item.method,
+          subscriptionFee,
+          perLessonFee
+        );
+        return;
+      }
+
       // 1. Upsert MonthlyBillingState
       await tx.monthlyBillingState.upsert({
         where: {
@@ -234,6 +418,13 @@ export async function confirmMonthlyBilling(
   }
 
   return { month, confirmedCount: results.length, results };
+}
+
+export async function changeCurrentMonthlyBillingMethod(
+  studentId: string,
+  method: BillingMethod
+) {
+  return confirmMonthlyBilling(getCurrentMonth(), [{ studentId, method }]);
 }
 
 /**

@@ -1,6 +1,6 @@
 import prisma from '../prisma';
 import { AppError } from '../middleware/errorHandler';
-import { ChargeStatus, ChargeType } from '@prisma/client';
+import { ChargeStatus, ChargeType, Role } from '@prisma/client';
 
 export interface ListChargesParams {
   studentId?: string;
@@ -24,6 +24,7 @@ export async function listCharges(params: ListChargesParams) {
           id: true,
           studentNumber: true,
           fullName: true,
+          deletedAt: true,
         },
       },
       attendance: {
@@ -86,10 +87,14 @@ export async function getChargeById(id: string) {
 
 /**
  * Waive an unpaid charge (BR-22).
- * Admin can waive an entire Unpaid charge.
+ * Admins and assistants can waive an entire Unpaid charge.
  * State becomes WAIVED.
  */
-export async function waiveCharge(chargeId: string) {
+export async function waiveCharge(chargeId: string, requestingRole: Role) {
+  if (requestingRole !== Role.ADMIN && requestingRole !== Role.ASSISTANT) {
+    throw new AppError(403, 'FORBIDDEN', 'Admin or Assistant access required');
+  }
+
   const charge = await prisma.charge.findUnique({
     where: { id: chargeId },
   });

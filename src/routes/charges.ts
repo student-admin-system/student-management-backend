@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import * as chargeService from '../services/chargeService';
-import { authenticate, requireAdmin } from '../middleware/auth';
+import { authenticate, requireAdminOrAssistant } from '../middleware/auth';
 import { AuthenticatedRequest } from '../types';
 import { AppError } from '../middleware/errorHandler';
 import { ChargeStatus, ChargeType } from '@prisma/client';
@@ -39,9 +39,10 @@ router.get('/:id', async (req, res, next) => {
 });
 
 // POST /api/charges/:id/waive (Admin only)
-router.post('/:id/waive', requireAdmin, async (req, res, next) => {
+router.post('/:id/waive', requireAdminOrAssistant, async (req, res, next) => {
   try {
-    const charge = await chargeService.waiveCharge(req.params.id as string);
+    const authReq = req as AuthenticatedRequest;
+    const charge = await chargeService.waiveCharge(req.params.id as string, authReq.user!.role);
     res.json(charge);
   } catch (error) {
     next(error);

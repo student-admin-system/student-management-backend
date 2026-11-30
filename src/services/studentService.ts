@@ -53,6 +53,7 @@ interface SearchStudentsQuery extends PaginationParams {
 async function checkDuplicatesByName(fullName: string): Promise<string[]> {
   const normalized = normalizeArabic(fullName);
   const students = await prisma.student.findMany({
+    where: { deletedAt: null },
     select: { id: true, fullName: true, studentNumber: true },
   });
 
@@ -151,7 +152,7 @@ export async function searchStudents(query: SearchStudentsQuery) {
   const targetMonth = month ?? getCurrentMonth();
 
   // Build base where clause
-  const where: Prisma.StudentWhereInput = {};
+  const where: Prisma.StudentWhereInput = { deletedAt: null };
 
   // Status filter
   if (forAttendance) {
@@ -261,24 +262,38 @@ export async function searchStudents(query: SearchStudentsQuery) {
 
   // Aggregate outstanding balances in one query
   const studentIds = students.map((s) => s.id);
-  const unpaidCharges =
+  const [unpaidCharges, waivedSubscriptionCharges] =
     studentIds.length > 0
-      ? await prisma.charge.groupBy({
-          by: ['studentId'],
-          where: {
-            studentId: { in: studentIds },
-            status: ChargeStatus.UNPAID,
-          },
-          _sum: {
-            amount: true,
-          },
-        })
-      : [];
+      ? await Promise.all([
+          prisma.charge.groupBy({
+            by: ['studentId'],
+            where: {
+              studentId: { in: studentIds },
+              status: ChargeStatus.UNPAID,
+            },
+            _sum: {
+              amount: true,
+            },
+          }),
+          prisma.charge.findMany({
+            where: {
+              studentId: { in: studentIds },
+              billedMonth: targetMonth,
+              type: 'SUBSCRIPTION',
+              status: ChargeStatus.WAIVED,
+            },
+            select: { studentId: true },
+          }),
+        ])
+      : [[], []];
 
   const balanceMap = new Map<string, number>();
   unpaidCharges.forEach((item) => {
     balanceMap.set(item.studentId, Number(item._sum.amount ?? 0));
   });
+  const waivedSubscriptionStudentIds = new Set(
+    waivedSubscriptionCharges.map((charge) => charge.studentId)
+  );
 
   const data = students.map((s) => {
     const combo = s.combinationHistories[0];
@@ -301,6 +316,7 @@ export async function searchStudents(query: SearchStudentsQuery) {
       school: s.school,
       enrollmentDate: s.enrollmentDate,
       monthlyBillingState: s.billingStates[0] ?? null,
+      hasWaivedSubscriptionCharge: waivedSubscriptionStudentIds.has(s.id),
       outstandingBalance: balanceMap.get(s.id) ?? 0,
     };
   });
@@ -391,9 +407,14 @@ export async function getStudentProfile(id: string) {
     ...pg,
     user: pg.recordedBy,
   }));
+  const formattedCharges = student.charges.map((charge) => ({
+    ...charge,
+    month: charge.billedMonth,
+  }));
 
   return {
     ...student,
+    charges: formattedCharges,
     paymentGroups: formattedPaymentGroups,
     currentLevel,
     currentCombination,
@@ -416,7 +437,7 @@ export async function getStudentProfile(id: string) {
 
 export async function updateStudent(id: string, data: UpdateStudentData, _userId: string) {
   const student = await prisma.student.findUnique({ where: { id } });
-  if (!student) {
+  if (!student || student.deletedAt) {
     throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
   }
 
@@ -527,7 +548,7 @@ export async function changeStudentStatus(
     },
   });
 
-  if (!student) {
+  if (!student || student.deletedAt) {
     throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
   }
 
@@ -607,35 +628,15 @@ export async function deleteStudent(id: string) {
   if (!student) {
     throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
   }
-
-  // Get lesson IDs associated with this student's attendance before deletion
-  const attendances = await prisma.attendance.findMany({
-    where: { studentId: id },
-    select: { lessonId: true },
-  });
-  const lessonIds = [...new Set(attendances.map((a) => a.lessonId))];
-
-  // BR-23: Permanently delete student — cascades handle most relations
-  await prisma.student.delete({ where: { id } });
-
-  // Delete lessons left without any attendance
-  if (lessonIds.length > 0) {
-    for (const lessonId of lessonIds) {
-      const remaining = await prisma.attendance.count({
-        where: { lessonId },
-      });
-      if (remaining === 0) {
-        await prisma.lesson.delete({ where: { id: lessonId } });
-      }
-    }
+  if (student.deletedAt) {
+    throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
   }
 
-  // D3: Recalculate fee freezing — remove frozen status for fees
-  // that no longer have any non-voided charges
-  // (Fee freezing is tracked by whether charges exist for a level+month;
-  //  after deleting the student's charges via cascade, some fees may now be unfrozen.)
-  // This is a no-op if no fee-freeze mechanism is tracked via a flag;
-  // the absence of charges is itself the unfreezing.
+  const deletedAt = new Date();
+  await prisma.student.update({
+    where: { id },
+    data: { deletedAt },
+  });
 
-  return { deleted: true };
+  return { deleted: true, deletedAt };
 }

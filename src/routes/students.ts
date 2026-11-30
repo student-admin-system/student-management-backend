@@ -104,7 +104,7 @@ router.patch('/:id/status', requireAdmin, validateBody(changeStatusSchema), asyn
   }
 });
 
-// DELETE /api/students/:id - Permanent Delete (Admin only)
+// DELETE /api/students/:id - Soft Delete (Admin only)
 router.delete('/:id', requireAdmin, async (req, res, next) => {
   try {
     const result = await studentService.deleteStudent(req.params.id as string);

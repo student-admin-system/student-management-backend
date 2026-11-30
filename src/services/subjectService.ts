@@ -45,6 +45,7 @@ export async function updateSubject(id: string, data: { name?: string; isActive?
     const activeStudentCount = await prisma.student.count({
       where: {
         status: 'ACTIVE',
+        deletedAt: null,
         combinationHistories: {
           some: {
             level: { subjectId: id },
@@ -122,6 +123,7 @@ export async function updateLevel(id: string, data: { name?: string; isActive?: 
     const activeStudentCount = await prisma.student.count({
       where: {
         status: 'ACTIVE',
+        deletedAt: null,
         combinationHistories: {
           some: { levelId: id },
         },

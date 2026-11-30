@@ -14,7 +14,12 @@ const recordAttendanceSchema = z.object({
   studentId: z.string().uuid('Invalid student ID'),
   lessonDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD'),
   levelId: z.string().uuid('Invalid level ID'),
-  billingAction: z.enum(['PAY_PER_LESSON', 'ATTEND_UNPAID', 'PAY_SUBSCRIPTION']).optional(),
+  billingAction: z.enum([
+    'PAY_PER_LESSON',
+    'ATTEND_UNPAID',
+    'PAY_SUBSCRIPTION',
+    'DEFER_SUBSCRIPTION',
+  ]).optional(),
   paidForLesson: z.boolean().optional(),
 });
 

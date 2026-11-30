@@ -68,6 +68,9 @@ export async function createPaymentGroup(input: CreatePaymentGroupInput) {
   if (!student) {
     throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
   }
+  if (student.deletedAt) {
+    throw new AppError(404, 'STUDENT_DELETED', 'لا يمكن تسجيل دفعة لطالب محذوف');
+  }
 
   // Fetch all selected charges
   const charges = await prisma.charge.findMany({
@@ -196,6 +199,9 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
   if (!student) {
     throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
   }
+  if (student.deletedAt) {
+    throw new AppError(404, 'STUDENT_DELETED', 'لا يمكن تسجيل اشتراك لطالب محذوف');
+  }
 
   const levelId = student.combinationHistories[0]?.levelId;
   if (!levelId) {
@@ -238,6 +244,23 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
         400,
         'MONTH_LOCKED_PER_LESSON',
         `طريقة المحاسبة لهذا الطالب مسجلة ومقفلة بنظام (الحصة الواحدة) لشهر (${month}) لوجود رسوم حصص مسجلة. لا يمكن تسجيل اشتراك شهري لنفس الشهر، ويمكن للمدير فقط إعادة ضبط طريقة الدفع للشهر من صفحة ملف الطالب إذا لزم الأمر.`
+      );
+    }
+
+    const waivedSubscriptionCharge = await tx.charge.findFirst({
+      where: {
+        studentId,
+        billedMonth: month,
+        type: 'SUBSCRIPTION',
+        status: 'WAIVED',
+      },
+    });
+
+    if (waivedSubscriptionCharge) {
+      throw new AppError(
+        400,
+        'SUBSCRIPTION_WAIVED',
+        `تم إعفاء اشتراك هذا الشهر (${month})، ولا يمكن تسجيل سداد له أو إلغاء الإعفاء.`
       );
     }
 
@@ -331,7 +354,7 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
 
 /**
  * Void a payment group (BR-07, PERM-10).
- * Admin only. Voids all payments in the group and returns charges to UNPAID.
+ * Admin only. Voids its payments and returns charges to their applicable state.
  */
 export async function voidPaymentGroup(paymentGroupId: string) {
   const group = await prisma.paymentGroup.findUnique({
@@ -373,11 +396,14 @@ export async function voidPaymentGroup(paymentGroupId: string) {
         },
       });
 
+      const isFutureSubscription =
+        p.charge.type === 'SUBSCRIPTION' &&
+        compareMonths(p.charge.billedMonth, getCurrentMonth()) > 0;
       await tx.charge.update({
         where: { id: p.chargeId },
-        data: {
-          status: ChargeStatus.UNPAID,
-        },
+        data: isFutureSubscription
+          ? { status: ChargeStatus.VOIDED, voidedAt }
+          : { status: ChargeStatus.UNPAID },
       });
     }
 
@@ -397,6 +423,7 @@ export async function listPaymentGroups(studentId?: string) {
           id: true,
           studentNumber: true,
           fullName: true,
+          deletedAt: true,
         },
       },
       recordedBy: {

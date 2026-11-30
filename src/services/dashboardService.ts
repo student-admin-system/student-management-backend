@@ -55,7 +55,7 @@ export async function getAdminDashboard() {
 
     // Active students count
     prisma.student.count({
-      where: { status: 'ACTIVE' },
+      where: { status: 'ACTIVE', deletedAt: null },
     }),
   ]);
 
@@ -85,16 +85,15 @@ export async function getAdminDashboard() {
   };
 }
 
-export async function getAssistantDashboard(userId: string) {
+export async function getAssistantDashboard() {
   const today = getCairoToday();
   const { start: startOfDay, end: endOfDay } = getCairoDayBounds(today);
 
   const [attendanceCount, todayPayments, businessSetting, activeStudentsCount] = await Promise.all([
-    // Attendance they entered today
+    // Daily attendance is shared with Admin.
     prisma.attendance.count({
       where: {
         isVoided: false,
-        recordedById: userId,
         entryTimestamp: {
           gte: startOfDay,
           lte: endOfDay,
@@ -102,11 +101,10 @@ export async function getAssistantDashboard(userId: string) {
       },
     }),
 
-    // Collections they recorded today
+    // Daily collections are shared with Admin.
     prisma.payment.findMany({
       where: {
         isVoided: false,
-        recordedById: userId,
         entryTimestamp: {
           gte: startOfDay,
           lte: endOfDay,
@@ -124,7 +122,7 @@ export async function getAssistantDashboard(userId: string) {
 
     // Active students count
     prisma.student.count({
-      where: { status: 'ACTIVE' },
+      where: { status: 'ACTIVE', deletedAt: null },
     }),
   ]);
 

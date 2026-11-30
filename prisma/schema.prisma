@@ -112,6 +112,7 @@ model Student {
   school         String?
   notes          String?
   status         StudentStatus          @default(ACTIVE)
+  deletedAt      DateTime?
   createdAt      DateTime               @default(now())
   updatedAt      DateTime               @updatedAt
 

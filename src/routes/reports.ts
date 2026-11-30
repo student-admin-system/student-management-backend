@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import * as reportService from '../services/reportService';
-import { authenticate, requireAdmin } from '../middleware/auth';
+import { authenticate, requireAdmin, requireAdminOrAssistant } from '../middleware/auth';
 import { AuthenticatedRequest } from '../types';
 import { AppError } from '../middleware/errorHandler';
 import { getCairoToday, getCurrentMonth } from '../utils/date';
@@ -20,12 +20,13 @@ router.get('/statement/:studentId', async (req, res, next) => {
 });
 
 // GET /api/reports/debtors (Admin only - PERM-15, D1)
-router.get('/debtors', requireAdmin, async (req, res, next) => {
+router.get('/debtors', requireAdminOrAssistant, async (req, res, next) => {
   try {
+    const authReq = req as AuthenticatedRequest;
     const list = await reportService.getDebtorsList({
       subjectId: req.query.subjectId as string | undefined,
       levelId: req.query.levelId as string | undefined,
-    });
+    }, authReq.user!.role);
     res.json(list);
   } catch (error) {
     next(error);
@@ -72,16 +73,11 @@ router.get('/financial', requireAdmin, async (req, res, next) => {
   }
 });
 
-// GET /api/reports/collections?date=... (Admin + Assistant with user filtering)
+// GET /api/reports/collections?date=... (Admin + Assistant, shared daily report)
 router.get('/collections', async (req, res, next) => {
   try {
-    const authReq = req as AuthenticatedRequest;
     const date = (req.query.date as string) || getCairoToday();
-    const report = await reportService.getDailyCollections(
-      date,
-      authReq.user!.id,
-      authReq.user!.role
-    );
+    const report = await reportService.getDailyCollections(date);
     res.json(report);
   } catch (error) {
     next(error);

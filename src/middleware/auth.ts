@@ -129,3 +129,14 @@ export function requireAdmin(req?: any, res?: any, next?: any): any {
     },
   ];
 }
+
+export function requireAdminOrAssistant(
+  req: AuthenticatedRequest,
+  _res: Response,
+  next: NextFunction
+): void {
+  if (req.user?.role !== 'ADMIN' && req.user?.role !== 'ASSISTANT') {
+    return next(new AppError(403, 'FORBIDDEN', 'Admin or Assistant access required'));
+  }
+  next();
+}

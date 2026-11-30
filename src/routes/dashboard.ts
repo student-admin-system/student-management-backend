@@ -15,7 +15,7 @@ router.get('/', async (req, res, next) => {
       const data = await dashboardService.getAdminDashboard();
       res.json(data);
     } else {
-      const data = await dashboardService.getAssistantDashboard(authReq.user!.id);
+      const data = await dashboardService.getAssistantDashboard();
       res.json(data);
     }
   } catch (error) {

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import * as billingService from '../services/billingService';
-import { authenticate, requireAdmin } from '../middleware/auth';
+import { authenticate, requireAdmin, requireAdminOrAssistant } from '../middleware/auth';
 import { validateBody } from '../middleware/validateRequest';
 import { AppError } from '../middleware/errorHandler';
 import { BillingMethod } from '@prisma/client';
@@ -24,6 +24,11 @@ const confirmBillingSchema = z.object({
 const reopenBillingSchema = z.object({
   studentId: z.string().uuid('Invalid student ID'),
   month: z.string().regex(/^\d{4}-\d{2}$/, 'Month must be YYYY-MM'),
+});
+
+const changeMethodSchema = z.object({
+  studentId: z.string().uuid('Invalid student ID'),
+  method: z.nativeEnum(BillingMethod),
 });
 
 // GET /api/billing/selection & /api/billing/candidates
@@ -55,6 +60,18 @@ router.get('/unconfirmed', requireAdmin, async (req, res, next) => {
 router.post('/confirm', requireAdmin, validateBody(confirmBillingSchema), async (req, res, next) => {
   try {
     const result = await billingService.confirmMonthlyBilling(req.body.month, req.body.confirmations);
+    res.json(result);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.patch('/method', requireAdminOrAssistant, validateBody(changeMethodSchema), async (req, res, next) => {
+  try {
+    const result = await billingService.changeCurrentMonthlyBillingMethod(
+      req.body.studentId,
+      req.body.method
+    );
     res.json(result);
   } catch (error) {
     next(error);

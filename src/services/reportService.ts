@@ -3,7 +3,7 @@ import { AppError } from '../middleware/errorHandler';
 import { getStudentProfile } from './studentService';
 import { getLessonAttendance, getStudentAttendanceReport } from './attendanceService';
 import { getUnconfirmedBillingList } from './billingService';
-import { ChargeStatus, Prisma } from '@prisma/client';
+import { ChargeStatus, Prisma, Role } from '@prisma/client';
 import { getCurrentMonth, isMonthValid, getCairoDayBounds } from '../utils/date';
 
 export { getStudentAttendanceReport };
@@ -16,10 +16,17 @@ export async function getStudentStatement(studentId: string) {
 }
 
 /**
- * FR-RPT-02: Debtors List (Admin only)
+ * FR-RPT-02: Debtors List (Admin and Assistant)
  * Filter by subjectId and levelId
  */
-export async function getDebtorsList(filters?: { subjectId?: string; levelId?: string }) {
+export async function getDebtorsList(
+  filters: { subjectId?: string; levelId?: string } | undefined,
+  requestingRole: Role
+) {
+  if (requestingRole !== Role.ADMIN && requestingRole !== Role.ASSISTANT) {
+    throw new AppError(403, 'FORBIDDEN', 'Admin or Assistant access required');
+  }
+
   // Find all unpaid charges
   const whereStudent: Prisma.StudentWhereInput = {
     charges: {
@@ -92,6 +99,7 @@ export async function getDebtorsList(filters?: { subjectId?: string; levelId?: s
       studentId: s.id,
       studentNumber: s.studentNumber,
       fullName: s.fullName,
+      deletedAt: s.deletedAt,
       guardianPhone: s.guardianPhone,
       studentPhone: s.studentPhone,
       levelId: combo?.levelId ?? null,
@@ -99,6 +107,11 @@ export async function getDebtorsList(filters?: { subjectId?: string; levelId?: s
       totalUnpaid: totalUnpaid.toString(),
       oldestUnpaidMonth,
       unpaidChargesCount: s.charges.length,
+      unpaidCharges: s.charges.map((charge) => ({
+        id: charge.id,
+        billedMonth: charge.billedMonth,
+        amount: charge.amount.toString(),
+      })),
     };
   });
 }
@@ -127,22 +140,34 @@ export async function getMonthlyFinancialSummary(month: string) {
   });
 
   // 1. Resolve exact student combinations for this month
-  const studentLevelRows = await prisma.$queryRaw<{ studentId: string; levelId: string }[]>`
-    SELECT "studentId", "levelId"
+  const studentLevelRows = await prisma.$queryRaw<{
+    studentId: string;
+    levelId: string;
+    deletedAt: Date | null;
+  }[]>`
+    SELECT sub."studentId", sub."levelId", s."deletedAt"
     FROM (
       SELECT DISTINCT ON ("studentId") "studentId", "levelId"
       FROM "student_combination_history"
       WHERE "month" <= ${month}
       ORDER BY "studentId", "month" DESC
     ) sub
+    JOIN "students" s ON s."id" = sub."studentId"
   `;
 
   const levelStudentsMap = new Map<string, string[]>();
+  const archivedStudentCountMap = new Map<string, number>();
   for (const row of studentLevelRows) {
     if (!levelStudentsMap.has(row.levelId)) {
       levelStudentsMap.set(row.levelId, []);
     }
     levelStudentsMap.get(row.levelId)!.push(row.studentId);
+    if (row.deletedAt) {
+      archivedStudentCountMap.set(
+        row.levelId,
+        (archivedStudentCountMap.get(row.levelId) ?? 0) + 1
+      );
+    }
   }
 
   const summary = [];
@@ -156,6 +181,7 @@ export async function getMonthlyFinancialSummary(month: string) {
         subjectName: level.subject.name,
         levelId: level.id,
         levelName: level.name,
+        archivedStudentsCount: 0,
         charged: '0',
         collected: '0',
         waived: '0',
@@ -205,6 +231,7 @@ export async function getMonthlyFinancialSummary(month: string) {
       subjectName: level.subject.name,
       levelId: level.id,
       levelName: level.name,
+      archivedStudentsCount: archivedStudentCountMap.get(level.id) ?? 0,
       charged: chargedTotal.toString(),
       collected: collectedTotal.toString(),
       waived: waivedTotal.toString(),
@@ -218,13 +245,9 @@ export async function getMonthlyFinancialSummary(month: string) {
 /**
  * FR-RPT-05: Daily Collections
  * Payments recorded on a specific date (based on entryTimestamp, D2).
- * Assistant can see only own entries. Admin can see all.
+ * Admin and Assistant see the same daily collection totals and entries.
  */
-export async function getDailyCollections(
-  date: string, // YYYY-MM-DD
-  userId?: string,
-  userRole?: 'ADMIN' | 'ASSISTANT'
-) {
+export async function getDailyCollections(date: string) {
   const { start: startOfDay, end: endOfDay } = getCairoDayBounds(date);
 
   const where: Prisma.PaymentWhereInput = {
@@ -235,11 +258,6 @@ export async function getDailyCollections(
     },
   };
 
-  // D1: Assistant can only view their own collections
-  if (userRole === 'ASSISTANT' && userId) {
-    where.recordedById = userId;
-  }
-
   const payments = await prisma.payment.findMany({
     where,
     include: {
@@ -248,6 +266,7 @@ export async function getDailyCollections(
           id: true,
           studentNumber: true,
           fullName: true,
+          deletedAt: true,
         },
       },
       charge: true,
