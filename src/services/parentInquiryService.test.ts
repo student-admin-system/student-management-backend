@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import app from '../app';
 import prisma from '../prisma';
-import { getCairoToday, getCurrentMonth } from '../utils/date';
+import { getCairoToday, getCurrentMonth, getPreviousMonth } from '../utils/date';
 import { getParentInquiry, normalizePhone } from './parentInquiryService';
 
 describe('Parent inquiry by phone', () => {
@@ -10,6 +10,7 @@ describe('Parent inquiry by phone', () => {
   let subjectId = '';
   let levelId = '';
   let studentId = '';
+  let userId = '';
   let examId = '';
   let lessonId = '';
   const phone = '+20 (10) 1234-5678';
@@ -52,6 +53,45 @@ describe('Parent inquiry by phone', () => {
     });
     studentId = student.id;
 
+    const user = await prisma.user.create({
+      data: {
+        username: `parent-inquiry-${suffix}`,
+        passwordHash: 'test-hash',
+        name: 'Parent Inquiry Test',
+        role: 'ADMIN',
+      },
+    });
+    userId = user.id;
+
+    const previousMonthCharge = await prisma.charge.create({
+      data: {
+        studentId,
+        billedMonth: getPreviousMonth(getCurrentMonth()),
+        type: 'SUBSCRIPTION',
+        amount: 300,
+        source: 'MONTHLY_CONFIRMATION',
+        status: 'UNPAID',
+      },
+    });
+    const paymentGroup = await prisma.paymentGroup.create({
+      data: {
+        studentId,
+        receivedOn: getCairoToday(),
+        recordedById: userId,
+        totalAmount: 50,
+      },
+    });
+    await prisma.payment.create({
+      data: {
+        paymentGroupId: paymentGroup.id,
+        studentId,
+        chargeId: previousMonthCharge.id,
+        amount: 50,
+        receivedOn: getCairoToday(),
+        recordedById: userId,
+      },
+    });
+
     const lesson = await prisma.lesson.create({
       data: { levelId, date: getCairoToday() },
     });
@@ -73,9 +113,15 @@ describe('Parent inquiry by phone', () => {
   afterAll(async () => {
     if (examId) await prisma.exam.deleteMany({ where: { id: examId } });
     if (lessonId) await prisma.lesson.deleteMany({ where: { id: lessonId } });
+    if (studentId) {
+      await prisma.payment.deleteMany({ where: { studentId } });
+      await prisma.paymentGroup.deleteMany({ where: { studentId } });
+      await prisma.charge.deleteMany({ where: { studentId } });
+    }
     if (studentId) await prisma.student.deleteMany({ where: { id: studentId } });
     if (levelId) await prisma.level.deleteMany({ where: { id: levelId } });
     if (subjectId) await prisma.subject.deleteMany({ where: { id: subjectId } });
+    if (userId) await prisma.user.deleteMany({ where: { id: userId } });
     await prisma.$disconnect();
   });
 
@@ -105,7 +151,11 @@ describe('Parent inquiry by phone', () => {
       billing: {
         method: 'SUBSCRIPTION',
         isConfirmed: true,
-        dueAmount: '250',
+        dueAmount: '500',
+        dueMonths: [
+          { month: getPreviousMonth(getCurrentMonth()), amount: '250' },
+          { month: getCurrentMonth(), amount: '250' },
+        ],
       },
       exams: [
         expect.objectContaining({
@@ -124,5 +174,12 @@ describe('Parent inquiry by phone', () => {
 
     expect(response.status).toBe(200);
     expect(response.body.students).toHaveLength(1);
+    expect(response.body.students[0].billing).toMatchObject({
+      dueAmount: '500',
+      dueMonths: [
+        { month: getPreviousMonth(getCurrentMonth()), amount: '250' },
+        { month: getCurrentMonth(), amount: '250' },
+      ],
+    });
   });
 });

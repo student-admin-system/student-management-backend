@@ -101,12 +101,9 @@ export async function getParentInquiry(phone: string, requestedMonth?: string) {
         select: { method: true, isConfirmed: true },
       },
       charges: {
-        where: { billedMonth: month, status: { not: ChargeStatus.VOIDED } },
-        orderBy: { createdAt: 'asc' },
+        where: { status: ChargeStatus.UNPAID },
         select: {
-          id: true,
-          type: true,
-          status: true,
+          billedMonth: true,
           amount: true,
           payments: {
             where: {
@@ -158,35 +155,27 @@ export async function getParentInquiry(phone: string, requestedMonth?: string) {
         status: lesson.attendances.length ? 'ATTENDED' : 'ABSENT',
       }));
 
-    const charges = student.charges.map((charge) => {
+    let totalDue = new Prisma.Decimal(0);
+    const dueByMonth = new Map<string, Prisma.Decimal>();
+    for (const charge of student.charges) {
       const paid = charge.payments.reduce(
         (sum, payment) => sum.add(payment.amount),
         new Prisma.Decimal(0)
       );
-      const remaining =
-        charge.status === ChargeStatus.UNPAID
-          ? Prisma.Decimal.max(charge.amount.sub(paid), new Prisma.Decimal(0))
-          : new Prisma.Decimal(0);
-      return {
-        id: charge.id,
-        type: charge.type,
-        status: charge.status,
-        amount: charge.amount.toString(),
-        paidAmount: paid.toString(),
-        remainingAmount: remaining.toString(),
-      };
-    });
+      const chargeDue = charge.amount.sub(paid);
+      const remaining = chargeDue.isPositive() ? chargeDue : new Prisma.Decimal(0);
+      if (!remaining.isPositive()) continue;
 
-    const financialTotals = charges.reduce(
-      (totals, charge) => ({
-        paid: totals.paid.add(charge.paidAmount),
-        waived: totals.waived.add(
-          charge.status === ChargeStatus.WAIVED ? charge.amount : '0'
-        ),
-        due: totals.due.add(charge.remainingAmount),
-      }),
-      { paid: new Prisma.Decimal(0), waived: new Prisma.Decimal(0), due: new Prisma.Decimal(0) }
-    );
+      totalDue = totalDue.add(remaining);
+      dueByMonth.set(
+        charge.billedMonth,
+        (dueByMonth.get(charge.billedMonth) ?? new Prisma.Decimal(0)).add(remaining)
+      );
+    }
+
+    const dueMonths = [...dueByMonth.entries()]
+      .sort(([firstMonth], [secondMonth]) => firstMonth.localeCompare(secondMonth))
+      .map(([dueMonth, amount]) => ({ month: dueMonth, amount: amount.toString() }));
 
     const examResults = await getStudentExamResults(student.id, month);
     return {
@@ -210,10 +199,8 @@ export async function getParentInquiry(phone: string, requestedMonth?: string) {
       billing: {
         method: student.billingStates[0]?.method ?? null,
         isConfirmed: student.billingStates[0]?.isConfirmed ?? false,
-        paidAmount: financialTotals.paid.toString(),
-        waivedAmount: financialTotals.waived.toString(),
-        dueAmount: financialTotals.due.toString(),
-        charges,
+        dueAmount: totalDue.toString(),
+        dueMonths,
       },
       exams: examResults.results,
     };
