@@ -35,6 +35,7 @@ describe('monthly billing changes', () => {
     await prisma.student.deleteMany({ where: { id: { in: studentIds } } });
     await prisma.fee.deleteMany({ where: { levelId: { in: levelIds } } });
     await prisma.lesson.deleteMany({ where: { levelId: { in: levelIds } } });
+    await prisma.levelSubject.deleteMany({ where: { levelId: { in: levelIds } } });
     await prisma.level.deleteMany({ where: { id: { in: levelIds } } });
     await prisma.subject.deleteMany({ where: { id: { in: subjectIds } } });
     await prisma.user.deleteMany({ where: { id: recordedById } });
@@ -46,14 +47,26 @@ describe('monthly billing changes', () => {
       data: { name: `Billing Test ${randomUUID()}` },
     });
     const level = await prisma.level.create({
-      data: { name: 'Test level', subjectId: subject.id },
+      data: { name: `Test level ${randomUUID()}` },
+    });
+    await prisma.levelSubject.create({
+      data: { levelId: level.id, subjectId: subject.id },
     });
     const student = await prisma.student.create({
       data: {
         fullName: `Billing Student ${randomUUID()}`,
         enrollmentDate: '2000-01-01',
-        combinationHistories: {
+        levelId: level.id,
+        levelHistories: {
           create: { levelId: level.id, month },
+        },
+        subjectEnrollments: {
+          create: {
+            levelId: level.id,
+            subjectId: subject.id,
+            month,
+            subjectStudentNumber: 1,
+          },
         },
         statusHistories: {
           create: { status: 'ACTIVE', effectiveDate: '2000-01-01' },
@@ -63,28 +76,32 @@ describe('monthly billing changes', () => {
     await prisma.fee.create({
       data: {
         levelId: level.id,
+        subjectId: subject.id,
         month,
         subscriptionFee: 125,
         perLessonFee: 20,
       },
     });
     fixtures.push({ studentId: student.id, levelId: level.id, subjectId: subject.id });
-    return { student, level };
+    return { student, level, subject };
   }
 
   it('creates an unpaid subscription charge for deferred first-session billing', async () => {
-    const { student, level } = await createStudentFixture();
+    const { student, level, subject } = await createStudentFixture();
 
     const result = await recordAttendance({
       studentId: student.id,
       levelId: level.id,
+      subjectId: subject.id,
       lessonDate: today,
       billingAction: 'DEFER_SUBSCRIPTION',
       recordedById,
     });
 
     const state = await prisma.monthlyBillingState.findUnique({
-      where: { studentId_month: { studentId: student.id, month } },
+      where: {
+        studentId_subjectId_month: { studentId: student.id, subjectId: subject.id, month },
+      },
     });
     expect(result.billingResult).toBe('SUBSCRIPTION_UNPAID');
     expect(state?.method).toBe('SUBSCRIPTION');
@@ -95,16 +112,17 @@ describe('monthly billing changes', () => {
   });
 
   it('removes current-month session payments and dues when switching to subscription', async () => {
-    const { student, level } = await createStudentFixture();
+    const { student, level, subject } = await createStudentFixture();
     await recordAttendance({
       studentId: student.id,
       levelId: level.id,
+      subjectId: subject.id,
       lessonDate: today,
       billingAction: 'PAY_PER_LESSON',
       recordedById,
     });
 
-    await changeCurrentMonthlyBillingMethod(student.id, 'SUBSCRIPTION');
+    await changeCurrentMonthlyBillingMethod(student.id, subject.id, 'SUBSCRIPTION');
 
     const charges = await prisma.charge.findMany({
       where: { studentId: student.id, billedMonth: month },
@@ -121,10 +139,11 @@ describe('monthly billing changes', () => {
   });
 
   it('shows the same daily attendance and collection totals to Admin and Assistant', async () => {
-    const { student, level } = await createStudentFixture();
+    const { student, level, subject } = await createStudentFixture();
     await recordAttendance({
       studentId: student.id,
       levelId: level.id,
+      subjectId: subject.id,
       lessonDate: today,
       billingAction: 'PAY_PER_LESSON',
       recordedById,
@@ -140,10 +159,12 @@ describe('monthly billing changes', () => {
   });
 
   it('keeps an exempt subscription charge waived and blocks subscription payment', async () => {
-    const { student } = await createStudentFixture();
+    const { student, level, subject } = await createStudentFixture();
     const charge = await prisma.charge.create({
       data: {
         studentId: student.id,
+        levelId: level.id,
+        subjectId: subject.id,
         billedMonth: month,
         type: 'SUBSCRIPTION',
         amount: 125,
@@ -155,6 +176,7 @@ describe('monthly billing changes', () => {
     await expect(
       createSubscriptionPayment({
         studentId: student.id,
+        subjectId: subject.id,
         month,
         receivedOn: today,
         recordedById,
@@ -175,10 +197,12 @@ describe('monthly billing changes', () => {
   });
 
   it('blocks paid and deferred subscription attendance for an exempt month', async () => {
-    const { student, level } = await createStudentFixture();
+    const { student, level, subject } = await createStudentFixture();
     const charge = await prisma.charge.create({
       data: {
         studentId: student.id,
+        levelId: level.id,
+        subjectId: subject.id,
         billedMonth: month,
         type: 'SUBSCRIPTION',
         amount: 125,
@@ -192,6 +216,7 @@ describe('monthly billing changes', () => {
         recordAttendance({
           studentId: student.id,
           levelId: level.id,
+          subjectId: subject.id,
           lessonDate: today,
           billingAction,
           recordedById,
@@ -205,11 +230,13 @@ describe('monthly billing changes', () => {
   });
 
   it('voids a future subscription charge instead of creating a future unpaid due', async () => {
-    const { student } = await createStudentFixture();
+    const { student, level, subject } = await createStudentFixture();
     const billedMonth = getNextMonth(month);
     const charge = await prisma.charge.create({
       data: {
         studentId: student.id,
+        levelId: level.id,
+        subjectId: subject.id,
         billedMonth,
         type: 'SUBSCRIPTION',
         amount: 125,
@@ -220,6 +247,7 @@ describe('monthly billing changes', () => {
     const group = await prisma.paymentGroup.create({
       data: {
         studentId: student.id,
+        subjectId: subject.id,
         receivedOn: today,
         recordedById,
         totalAmount: 125,
@@ -253,24 +281,29 @@ describe('monthly billing changes', () => {
   });
 
   it('soft-deletes students without removing their financial history or searchability by ID', async () => {
-    const { student, level } = await createStudentFixture();
+    const { student, level, subject } = await createStudentFixture();
     await recordAttendance({
       studentId: student.id,
       levelId: level.id,
+      subjectId: subject.id,
       lessonDate: today,
       billingAction: 'PAY_PER_LESSON',
       recordedById,
     });
     const before = await getStudentProfile(student.id);
     const financialBefore = await getMonthlyFinancialSummary(month);
-    const levelSummaryBefore = financialBefore.summary.find((item) => item.levelId === level.id);
+    const levelSummaryBefore = financialBefore.summary.find(
+      (item) => item.levelId === level.id && item.subjectId === subject.id
+    );
 
     await deleteStudent(student.id);
 
     const after = await getStudentProfile(student.id);
     const search = await searchStudents({ q: student.fullName, page: 1, pageSize: 20 });
     const financialAfter = await getMonthlyFinancialSummary(month);
-    const levelSummaryAfter = financialAfter.summary.find((item) => item.levelId === level.id);
+    const levelSummaryAfter = financialAfter.summary.find(
+      (item) => item.levelId === level.id && item.subjectId === subject.id
+    );
     expect(after.deletedAt).toBeInstanceOf(Date);
     expect(after.charges).toEqual(before.charges);
     expect(after.paymentGroups).toEqual(before.paymentGroups);

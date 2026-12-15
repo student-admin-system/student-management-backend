@@ -15,6 +15,11 @@ import {
   Prisma,
   StudentStatus,
 } from '@prisma/client';
+import {
+  activeEnrollmentWhere,
+  assertSubjectOffered,
+  getStudentLevelForMonth,
+} from './enrollmentService';
 
 export interface StudentBillingSelectionItem {
   studentId: string;
@@ -22,15 +27,24 @@ export interface StudentBillingSelectionItem {
   fullName: string;
   levelId: string;
   levelName: string;
+  subjectId: string;
   subjectName: string;
   suggestedMethod: BillingMethod;
   isConfirmed: boolean;
   confirmedMethod?: BillingMethod | null;
   unchargedAttendancesCount: number;
+  unchargedAttendanceCount: number;
+}
+
+export interface BillingConfirmation {
+  studentId: string;
+  subjectId: string;
+  method: BillingMethod;
 }
 
 /**
  * Get monthly billing selection list for a given month (BR-10).
+ * One row per (student, subject) because billing is tracked per subject.
  * Lists all Active students except those enrolled in the target month (BR-10.1).
  * Includes suggestion from previous month (BR-10.2).
  */
@@ -41,7 +55,6 @@ export async function getBillingSelectionList(month: string): Promise<StudentBil
 
   const prevMonth = getPreviousMonth(month);
 
-  // Active students whose enrollment month is not the target month
   const students = await prisma.student.findMany({
     where: {
       status: StudentStatus.ACTIVE,
@@ -51,63 +64,85 @@ export async function getBillingSelectionList(month: string): Promise<StudentBil
           startsWith: month,
         },
       },
+      subjectEnrollments: {
+        some: activeEnrollmentWhere(month),
+      },
     },
     include: {
-      combinationHistories: {
-        where: { month: { lte: month } },
-        orderBy: { month: 'desc' },
-        take: 1,
-        include: {
-          level: {
-            include: { subject: true },
-          },
-        },
+      level: true,
+      subjectEnrollments: {
+        where: activeEnrollmentWhere(month),
+        include: { subject: true },
+        orderBy: { subjectStudentNumber: 'asc' },
       },
       billingStates: {
         where: {
           month: { in: [month, prevMonth] },
         },
       },
-      attendances: {
-        where: {
-          isVoided: false,
-          lesson: {
-            date: { startsWith: month },
-          },
-          charges: {
-            none: {
-              status: { not: 'VOIDED' },
-            },
-          },
-        },
-        select: { id: true },
-      },
     },
     orderBy: { studentNumber: 'asc' },
   });
 
-  return students.map((s) => {
-    const currentBilling = s.billingStates.find((b) => b.month === month);
-    const prevBilling = s.billingStates.find((b) => b.month === prevMonth);
-    const combo = s.combinationHistories[0];
+  if (students.length === 0) return [];
 
-    // BR-10.2: Last month's method is pre-filled as suggestion, default PER_LESSON
-    const suggestedMethod = prevBilling?.method ?? BillingMethod.PER_LESSON;
-
-    return {
-      studentId: s.id,
-      studentNumber: s.studentNumber,
-      fullName: s.fullName,
-      levelId: combo?.levelId ?? '',
-      levelName: combo?.level.name ?? '',
-      subjectName: combo?.level.subject.name ?? '',
-      suggestedMethod,
-      isConfirmed: currentBilling?.isConfirmed ?? false,
-      confirmedMethod: currentBilling?.isConfirmed ? currentBilling.method : null,
-      unchargedAttendancesCount: s.attendances.length,
-      unchargedAttendanceCount: s.attendances.length,
-    };
+  // Attendances in the month that have not generated a charge yet, per subject.
+  const unchargedAttendances = await prisma.attendance.findMany({
+    where: {
+      studentId: { in: students.map((student) => student.id) },
+      isVoided: false,
+      lesson: {
+        date: { startsWith: month },
+      },
+      charges: {
+        none: {
+          status: { not: ChargeStatus.VOIDED },
+        },
+      },
+    },
+    select: { studentId: true, lesson: { select: { subjectId: true } } },
   });
+
+  const unchargedCountMap = new Map<string, number>();
+  for (const attendance of unchargedAttendances) {
+    const key = `${attendance.studentId}:${attendance.lesson.subjectId}`;
+    unchargedCountMap.set(key, (unchargedCountMap.get(key) ?? 0) + 1);
+  }
+
+  const data: StudentBillingSelectionItem[] = [];
+
+  for (const student of students) {
+    for (const enrollment of student.subjectEnrollments) {
+      const currentBilling = student.billingStates.find(
+        (billing) => billing.month === month && billing.subjectId === enrollment.subjectId
+      );
+      const prevBilling = student.billingStates.find(
+        (billing) => billing.month === prevMonth && billing.subjectId === enrollment.subjectId
+      );
+
+      // BR-10.2: Last month's method is pre-filled as suggestion, default PER_LESSON
+      const suggestedMethod = prevBilling?.method ?? BillingMethod.PER_LESSON;
+      const unchargedCount =
+        unchargedCountMap.get(`${student.id}:${enrollment.subjectId}`) ?? 0;
+
+      data.push({
+        studentId: student.id,
+        studentNumber: student.studentNumber,
+        fullName: student.fullName,
+        levelId: enrollment.levelId,
+        levelName: student.level?.name ?? '',
+        subjectId: enrollment.subjectId,
+        subjectName: enrollment.subject.name,
+        suggestedMethod,
+        isConfirmed: currentBilling?.isConfirmed ?? false,
+        confirmedMethod: currentBilling?.isConfirmed ? currentBilling.method : null,
+        unchargedAttendancesCount: unchargedCount,
+        unchargedAttendanceCount: unchargedCount,
+      });
+    }
+  }
+
+  return data;
 }
 
 /**
@@ -120,15 +155,22 @@ export async function getUnconfirmedBillingList(month: string) {
 
 async function applyCurrentMonthBillingMethod(
   tx: Prisma.TransactionClient,
-  studentId: string,
-  month: string,
-  method: BillingMethod,
-  subscriptionFee: Prisma.Decimal,
-  perLessonFee: Prisma.Decimal
+  input: {
+    studentId: string;
+    levelId: string;
+    subjectId: string;
+    month: string;
+    method: BillingMethod;
+    subscriptionFee: Prisma.Decimal;
+    perLessonFee: Prisma.Decimal;
+  }
 ) {
+  const { studentId, levelId, subjectId, month, method, subscriptionFee, perLessonFee } = input;
+
   const activeCharges = await tx.charge.findMany({
     where: {
       studentId,
+      subjectId,
       billedMonth: month,
       status: { not: 'VOIDED' },
     },
@@ -223,6 +265,8 @@ async function applyCurrentMonthBillingMethod(
       await tx.charge.create({
         data: {
           studentId,
+          levelId,
+          subjectId,
           billedMonth: month,
           type: ChargeType.SUBSCRIPTION,
           amount: subscriptionFee,
@@ -255,7 +299,7 @@ async function applyCurrentMonthBillingMethod(
       where: {
         studentId,
         isVoided: false,
-        lesson: { date: { startsWith: month } },
+        lesson: { date: { startsWith: month }, subjectId },
         charges: { none: { status: { not: ChargeStatus.VOIDED } } },
       },
       select: { id: true },
@@ -264,6 +308,8 @@ async function applyCurrentMonthBillingMethod(
       await tx.charge.create({
         data: {
           studentId,
+          levelId,
+          subjectId,
           billedMonth: month,
           type: ChargeType.PER_LESSON,
           amount: perLessonFee,
@@ -276,19 +322,17 @@ async function applyCurrentMonthBillingMethod(
   }
 
   await tx.monthlyBillingState.upsert({
-    where: { studentId_month: { studentId, month } },
+    where: { studentId_subjectId_month: { studentId, subjectId, month } },
     update: { method, isConfirmed: true, confirmedAt: new Date() },
-    create: { studentId, month, method, isConfirmed: true, confirmedAt: new Date() },
+    create: { studentId, subjectId, month, method, isConfirmed: true, confirmedAt: new Date() },
   });
 }
 
 /**
- * Confirm monthly billing for one or multiple students (BR-02, BR-04, BR-10, BR-25).
+ * Confirm monthly billing for one or multiple student/subject pairs
+ * (BR-02, BR-04, BR-10, BR-25).
  */
-export async function confirmMonthlyBilling(
-  month: string,
-  confirmations: Array<{ studentId: string; method: BillingMethod }>
-) {
+export async function confirmMonthlyBilling(month: string, confirmations: BillingConfirmation[]) {
   if (!isMonthValid(month)) {
     throw new AppError(400, 'INVALID_MONTH', 'Invalid month format (YYYY-MM)');
   }
@@ -304,45 +348,49 @@ export async function confirmMonthlyBilling(
   for (const item of confirmations) {
     const student = await prisma.student.findFirst({
       where: { id: item.studentId },
-      include: {
-        combinationHistories: {
-          where: { month: { lte: month } },
-          orderBy: { month: 'desc' },
-          take: 1,
-        },
-      },
     });
 
     if (!student || student.deletedAt) {
       throw new AppError(404, 'STUDENT_NOT_FOUND', `Student ${item.studentId} not found`);
     }
 
-    const levelId = student.combinationHistories[0]?.levelId;
+    const levelId = await getStudentLevelForMonth(item.studentId, month);
     if (!levelId) {
-      throw new AppError(400, 'NO_COMBINATION', `Student ${student.fullName} has no combination for month ${month}`);
+      throw new AppError(
+        400,
+        'NO_COMBINATION',
+        `Student ${student.fullName} has no level for month ${month}`
+      );
     }
 
-    const fee = await getEffectiveFee(levelId, month);
+    await assertSubjectOffered(levelId, item.subjectId);
+
+    const fee = await getEffectiveFee(levelId, item.subjectId, month);
     const subscriptionFee = fee?.subscriptionFee ?? new Prisma.Decimal(0);
     const perLessonFee = fee?.perLessonFee ?? new Prisma.Decimal(0);
 
     await prisma.$transaction(async (tx) => {
       if (month === currentMonth) {
-        await applyCurrentMonthBillingMethod(
-          tx,
-          item.studentId,
+        await applyCurrentMonthBillingMethod(tx, {
+          studentId: item.studentId,
+          levelId,
+          subjectId: item.subjectId,
           month,
-          item.method,
+          method: item.method,
           subscriptionFee,
-          perLessonFee
-        );
+          perLessonFee,
+        });
         return;
       }
 
       // 1. Upsert MonthlyBillingState
       await tx.monthlyBillingState.upsert({
         where: {
-          studentId_month: { studentId: item.studentId, month },
+          studentId_subjectId_month: {
+            studentId: item.studentId,
+            subjectId: item.subjectId,
+            month,
+          },
         },
         update: {
           method: item.method,
@@ -351,6 +399,7 @@ export async function confirmMonthlyBilling(
         },
         create: {
           studentId: item.studentId,
+          subjectId: item.subjectId,
           month,
           method: item.method,
           isConfirmed: true,
@@ -363,6 +412,7 @@ export async function confirmMonthlyBilling(
         const existingSubCharge = await tx.charge.findFirst({
           where: {
             studentId: item.studentId,
+            subjectId: item.subjectId,
             billedMonth: month,
             type: ChargeType.SUBSCRIPTION,
             status: { not: 'VOIDED' },
@@ -373,6 +423,8 @@ export async function confirmMonthlyBilling(
           await tx.charge.create({
             data: {
               studentId: item.studentId,
+              levelId,
+              subjectId: item.subjectId,
               billedMonth: month,
               type: ChargeType.SUBSCRIPTION,
               amount: subscriptionFee,
@@ -389,6 +441,7 @@ export async function confirmMonthlyBilling(
             isVoided: false,
             lesson: {
               date: { startsWith: month },
+              subjectId: item.subjectId,
             },
             charges: {
               none: {
@@ -402,6 +455,8 @@ export async function confirmMonthlyBilling(
           await tx.charge.create({
             data: {
               studentId: item.studentId,
+              levelId,
+              subjectId: item.subjectId,
               billedMonth: month,
               type: ChargeType.PER_LESSON,
               amount: perLessonFee,
@@ -414,7 +469,12 @@ export async function confirmMonthlyBilling(
       }
     });
 
-    results.push({ studentId: item.studentId, status: 'CONFIRMED', method: item.method });
+    results.push({
+      studentId: item.studentId,
+      subjectId: item.subjectId,
+      status: 'CONFIRMED',
+      method: item.method,
+    });
   }
 
   return { month, confirmedCount: results.length, results };
@@ -422,9 +482,10 @@ export async function confirmMonthlyBilling(
 
 export async function changeCurrentMonthlyBillingMethod(
   studentId: string,
+  subjectId: string,
   method: BillingMethod
 ) {
-  return confirmMonthlyBilling(getCurrentMonth(), [{ studentId, method }]);
+  return confirmMonthlyBilling(getCurrentMonth(), [{ studentId, subjectId, method }]);
 }
 
 /**
@@ -433,24 +494,35 @@ export async function changeCurrentMonthlyBillingMethod(
  * If any charge is Paid, payment group must be voided first (BR-07).
  * Waived charges are voided as well (BR-08, OQ1).
  * Attendance is untouched.
+ *
+ * When `subjectId` is provided only that subject is reopened, so one subject's
+ * billing can be corrected without touching the others.
  */
-export async function reopenMonthlyBilling(studentId: string, month: string) {
+export async function reopenMonthlyBilling(studentId: string, month: string, subjectId?: string) {
   if (!isMonthValid(month)) {
     throw new AppError(400, 'INVALID_MONTH', 'Invalid month format (YYYY-MM)');
   }
 
-  const billingState = await prisma.monthlyBillingState.findUnique({
-    where: { studentId_month: { studentId, month } },
+  const billingStates = await prisma.monthlyBillingState.findMany({
+    where: {
+      studentId,
+      month,
+      isConfirmed: true,
+      ...(subjectId ? { subjectId } : {}),
+    },
   });
 
-  if (!billingState || !billingState.isConfirmed) {
+  if (billingStates.length === 0) {
     throw new AppError(400, 'MONTH_NOT_CONFIRMED', 'Month is not confirmed for this student');
   }
 
-  // Find all non-voided charges for this student in this billedMonth
+  const reopenedSubjectIds = billingStates.map((state) => state.subjectId);
+
+  // Find all non-voided charges for these subjects in this billed month
   const charges = await prisma.charge.findMany({
     where: {
       studentId,
+      subjectId: { in: reopenedSubjectIds },
       billedMonth: month,
       status: { not: 'VOIDED' },
     },
@@ -472,7 +544,7 @@ export async function reopenMonthlyBilling(studentId: string, month: string) {
   }
 
   await prisma.$transaction(async (tx) => {
-    // Void all charges for this month
+    // Void all charges for this month (scoped to the reopened subjects)
     for (const c of charges) {
       await tx.charge.update({
         where: { id: c.id },
@@ -483,9 +555,9 @@ export async function reopenMonthlyBilling(studentId: string, month: string) {
       });
     }
 
-    // Set billing state to unconfirmed
-    await tx.monthlyBillingState.update({
-      where: { id: billingState.id },
+    // Set billing states to unconfirmed
+    await tx.monthlyBillingState.updateMany({
+      where: { id: { in: billingStates.map((state) => state.id) } },
       data: {
         isConfirmed: false,
         confirmedAt: null,
@@ -493,5 +565,11 @@ export async function reopenMonthlyBilling(studentId: string, month: string) {
     });
   });
 
-  return { studentId, month, status: 'REOPENED' };
+  return {
+    studentId,
+    month,
+    subjectId: subjectId ?? null,
+    reopenedSubjectIds,
+    status: 'REOPENED',
+  };
 }

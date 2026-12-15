@@ -2,6 +2,11 @@ import { Prisma } from '@prisma/client';
 import prisma from '../prisma';
 import { AppError } from '../middleware/errorHandler';
 import { getCurrentMonth, getMonthFromDate, isDateValid, isMonthValid } from '../utils/date';
+import {
+  enrollmentCoverageWhere,
+  getStudentLevelForMonth,
+  getStudentSubjectIdsForMonth,
+} from './enrollmentService';
 
 export interface CreateExamInput {
   subjectId: string;
@@ -31,37 +36,53 @@ function assertScorePrecision(score: number) {
   }
 }
 
+async function assertLevelOffersSubject(levelId: string, subjectId: string) {
+  const offer = await prisma.levelSubject.findUnique({
+    where: { levelId_subjectId: { levelId, subjectId } },
+    include: { level: true, subject: true },
+  });
+  if (!offer) {
+    throw new AppError(400, 'LEVEL_SUBJECT_MISMATCH', 'المستوى لا يقدم المادة المختارة');
+  }
+  return offer;
+}
+
 async function findExam(examId: string) {
   const exam = await prisma.exam.findUnique({
     where: { id: examId },
     include: {
       subject: { select: { id: true, name: true } },
-      level: { select: { id: true, name: true, subjectId: true } },
+      level: { select: { id: true, name: true } },
     },
   });
   if (!exam) throw new AppError(404, 'EXAM_NOT_FOUND', 'الامتحان غير موجود');
   return exam;
 }
 
-async function getEligibleStudents(exam: { id: string; date: string; month: string; levelId: string }) {
+async function getEligibleStudents(exam: {
+  id: string;
+  date: string;
+  month: string;
+  levelId: string;
+  subjectId: string;
+}) {
   const candidates = await prisma.student.findMany({
     where: {
       deletedAt: null,
       enrollmentDate: { lte: exam.date },
-      combinationHistories: {
-        some: { levelId: exam.levelId, month: { lte: exam.month } },
+      levelId: exam.levelId,
+      subjectEnrollments: {
+        some: {
+          subjectId: exam.subjectId,
+          levelId: exam.levelId,
+          ...enrollmentCoverageWhere(exam.month),
+        },
       },
     },
     select: {
       id: true,
       studentNumber: true,
       fullName: true,
-      combinationHistories: {
-        where: { month: { lte: exam.month } },
-        orderBy: { month: 'desc' },
-        take: 1,
-        select: { levelId: true },
-      },
       statusHistories: {
         where: { effectiveDate: { lte: exam.date } },
         orderBy: { effectiveDate: 'desc' },
@@ -72,11 +93,7 @@ async function getEligibleStudents(exam: { id: string; date: string; month: stri
     orderBy: { studentNumber: 'asc' },
   });
 
-  return candidates.filter(
-    (student) =>
-      student.combinationHistories[0]?.levelId === exam.levelId &&
-      student.statusHistories[0]?.status === 'ACTIVE'
-  );
+  return candidates.filter((student) => student.statusHistories[0]?.status === 'ACTIVE');
 }
 
 export async function listExams(filters: {
@@ -86,14 +103,7 @@ export async function listExams(filters: {
 }) {
   if (filters.month) assertMonth(filters.month);
   if (filters.levelId && filters.subjectId) {
-    const level = await prisma.level.findUnique({
-      where: { id: filters.levelId },
-      select: { subjectId: true },
-    });
-    if (!level) throw new AppError(404, 'LEVEL_NOT_FOUND', 'المستوى غير موجود');
-    if (level.subjectId !== filters.subjectId) {
-      throw new AppError(400, 'LEVEL_SUBJECT_MISMATCH', 'المستوى لا يتبع المادة المختارة');
-    }
+    await assertLevelOffersSubject(filters.levelId, filters.subjectId);
   }
 
   return prisma.exam.findMany({
@@ -125,15 +135,8 @@ export async function createExam(input: CreateExamInput) {
     throw new AppError(400, 'INVALID_MAX_SCORE', 'الدرجة النهائية أكبر من الحد المسموح');
   }
 
-  const level = await prisma.level.findUnique({
-    where: { id: input.levelId },
-    select: { id: true, subjectId: true, isActive: true, subject: { select: { isActive: true } } },
-  });
-  if (!level) throw new AppError(404, 'LEVEL_NOT_FOUND', 'المستوى غير موجود');
-  if (level.subjectId !== input.subjectId) {
-    throw new AppError(400, 'LEVEL_SUBJECT_MISMATCH', 'المستوى لا يتبع المادة المختارة');
-  }
-  if (!level.isActive || !level.subject.isActive) {
+  const offer = await assertLevelOffersSubject(input.levelId, input.subjectId);
+  if (!offer.isActive || !offer.level.isActive || !offer.subject.isActive) {
     throw new AppError(400, 'SUBJECT_LEVEL_INACTIVE', 'لا يمكن إنشاء امتحان لمادة أو مستوى غير نشط');
   }
 
@@ -195,7 +198,7 @@ export async function saveExamResults(examId: string, results: ExamGradeInput[])
   const eligibleStudents = await getEligibleStudents(exam);
   const eligibleIds = new Set(eligibleStudents.map((student) => student.id));
   if (studentIds.some((studentId) => !eligibleIds.has(studentId))) {
-    throw new AppError(400, 'STUDENT_NOT_ELIGIBLE', 'يوجد طالب غير مسجل ونشط في مادة ومستوى الامتحان');
+    throw new AppError(400, 'STUDENT_NOT_ELIGIBLE', 'يوجد طالب غير مسجل في مادة ومستوى الامتحان');
   }
 
   const maxScore = new Prisma.Decimal(exam.maxScore);
@@ -242,12 +245,6 @@ export async function getStudentExamResults(studentId: string, requestedMonth?: 
     select: {
       id: true,
       enrollmentDate: true,
-      combinationHistories: {
-        where: { month: { lte: month } },
-        orderBy: { month: 'desc' },
-        take: 1,
-        select: { levelId: true },
-      },
       statusHistories: {
         where: { effectiveDate: { lte: `${month}-31` } },
         orderBy: { effectiveDate: 'asc' },
@@ -257,13 +254,17 @@ export async function getStudentExamResults(studentId: string, requestedMonth?: 
   });
   if (!student) throw new AppError(404, 'STUDENT_NOT_FOUND', 'الطالب غير موجود');
 
-  const levelId = student.combinationHistories[0]?.levelId;
-  if (!levelId) return { month, results: [] };
+  const [levelId, subjectIds] = await Promise.all([
+    getStudentLevelForMonth(studentId, month),
+    getStudentSubjectIdsForMonth(studentId, month),
+  ]);
+  if (!levelId || subjectIds.length === 0) return { month, results: [] };
 
   const exams = await prisma.exam.findMany({
     where: {
       month,
       levelId,
+      subjectId: { in: subjectIds },
       date: { gte: student.enrollmentDate },
     },
     include: {
@@ -292,6 +293,8 @@ export async function getStudentExamResults(studentId: string, requestedMonth?: 
       date: exam.date,
       month: exam.month,
       maxScore: exam.maxScore.toString(),
+      subjectId: exam.subjectId,
+      subjectName: exam.subject.name,
       subject: exam.subject,
       level: exam.level,
       score: exam.results[0]?.score.toString() ?? null,

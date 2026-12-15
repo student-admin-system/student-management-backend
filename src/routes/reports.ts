@@ -42,6 +42,7 @@ router.get('/attendance/student/:studentId', async (req, res, next) => {
       req.params.studentId as string,
       {
         month: req.query.month as string | undefined,
+        subjectId: req.query.subjectId as string | undefined,
         page: req.query.page as string | undefined,
         pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
       }
@@ -60,6 +61,7 @@ router.get('/attendance', async (req, res, next) => {
         req.query.studentId as string,
         {
           month: req.query.month as string | undefined,
+          subjectId: req.query.subjectId as string | undefined,
           page: req.query.page as string | undefined,
           pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
         }
@@ -71,7 +73,15 @@ router.get('/attendance', async (req, res, next) => {
     if (!levelId) {
       throw new AppError(400, 'LEVEL_REQUIRED', 'levelId query parameter is required');
     }
-    const report = await reportService.getAttendanceReport(levelId, date);
+    const report = await reportService.getAttendanceReport({
+      levelId,
+      date,
+      subjectId: req.query.subjectId as string | undefined,
+      status: req.query.status as string | undefined,
+      paymentMethod: (req.query.paymentMethod || req.query.billingMethod) as string | undefined,
+      page: req.query.page as string | undefined,
+      pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
+    });
     res.json(report);
   } catch (error) {
     next(error);

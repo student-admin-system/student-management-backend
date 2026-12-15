@@ -17,14 +17,28 @@ const updateSubjectSchema = z.object({
   isActive: z.boolean().optional(),
 });
 
-const createLevelSchema = z.object({
-  subjectId: z.string().uuid('Invalid subject ID'),
-  name: z.string().min(1, 'Level name is required'),
-});
+const createLevelSchema = z
+  .object({
+    subjectId: z.string().uuid('Invalid subject ID').optional(),
+    subjectIds: z.array(z.string().uuid('Invalid subject ID')).optional(),
+    name: z.string().min(1, 'Level name is required'),
+  })
+  .refine(
+    (data) => (data.subjectIds && data.subjectIds.length > 0) || !!data.subjectId,
+    { message: 'At least one subject is required', path: ['subjectIds'] }
+  );
 
 const updateLevelSchema = z.object({
   name: z.string().min(1).optional(),
   isActive: z.boolean().optional(),
+});
+
+const addLevelSubjectSchema = z.object({
+  subjectId: z.string().uuid('Invalid subject ID'),
+});
+
+const updateLevelSubjectSchema = z.object({
+  isActive: z.boolean(),
 });
 
 // ---------------------------------------------------------------------------
@@ -85,6 +99,53 @@ router.patch('/levels/:id', requireAdmin, validateBody(updateLevelSchema), async
   try {
     const level = await subjectService.updateLevel(req.params.id as string, req.body);
     res.json(level);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post(
+  '/levels/:id/subjects',
+  requireAdmin,
+  validateBody(addLevelSubjectSchema),
+  async (req, res, next) => {
+    try {
+      const offer = await subjectService.addLevelSubject(
+        req.params.id as string,
+        req.body.subjectId
+      );
+      res.status(201).json(offer);
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+router.patch(
+  '/levels/:id/subjects/:subjectId',
+  requireAdmin,
+  validateBody(updateLevelSubjectSchema),
+  async (req, res, next) => {
+    try {
+      const offer = await subjectService.updateLevelSubject(
+        req.params.id as string,
+        req.params.subjectId as string,
+        req.body
+      );
+      res.json(offer);
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+router.delete('/levels/:id/subjects/:subjectId', requireAdmin, async (req, res, next) => {
+  try {
+    const result = await subjectService.removeLevelSubject(
+      req.params.id as string,
+      req.params.subjectId as string
+    );
+    res.json(result);
   } catch (error) {
     next(error);
   }

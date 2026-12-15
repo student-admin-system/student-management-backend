@@ -3,14 +3,14 @@ import { AppError } from '../middleware/errorHandler';
 import { getCurrentMonth, compareMonths, isMonthValid } from '../utils/date';
 
 // ---------------------------------------------------------------------------
-// Fee lookup helper: get the effective fee for a level+month
+// Fee lookup helper: effective fee for a level+subject+month
 // (most recent fee from that month or earlier — BR-17.2)
 // ---------------------------------------------------------------------------
-export async function getEffectiveFee(levelId: string, month: string) {
-  // Get the fee for the exact month or the most recent earlier one
+export async function getEffectiveFee(levelId: string, subjectId: string, month: string) {
   const fee = await prisma.fee.findFirst({
     where: {
       levelId,
+      subjectId,
       month: { lte: month },
     },
     orderBy: { month: 'desc' },
@@ -18,26 +18,37 @@ export async function getEffectiveFee(levelId: string, month: string) {
   return fee ?? null;
 }
 
+async function assertLevelSubject(levelId: string, subjectId: string) {
+  const offer = await prisma.levelSubject.findUnique({
+    where: { levelId_subjectId: { levelId, subjectId } },
+    include: { level: true, subject: true },
+  });
+  if (!offer) {
+    throw new AppError(400, 'SUBJECT_NOT_IN_LEVEL', 'Level does not offer the selected subject');
+  }
+  return offer;
+}
+
 // ---------------------------------------------------------------------------
-// List fees for a level (optionally filtered by month range)
+// List fees for a level (optionally filtered by subject and month range)
 // ---------------------------------------------------------------------------
-export async function listFees(levelId: string) {
+export async function listFees(levelId: string, subjectId?: string) {
   const level = await prisma.level.findUnique({ where: { id: levelId } });
   if (!level) throw new AppError(404, 'LEVEL_NOT_FOUND', 'Level not found');
 
   return prisma.fee.findMany({
-    where: { levelId },
-    orderBy: { month: 'desc' },
+    where: { levelId, ...(subjectId ? { subjectId } : {}) },
+    include: { subject: true, level: true },
+    orderBy: [{ month: 'desc' }, { subject: { name: 'asc' } }],
   });
 }
 
 // ---------------------------------------------------------------------------
-// Upsert fee (set/update fee for a specific month)
-// BR-17.3: Admin can set fees for current or future months only
-// BR-17.4: Cannot edit a month that already has non-voided charges
+// Upsert fee per level+subject+month
 // ---------------------------------------------------------------------------
 export async function upsertFee(data: {
   levelId: string;
+  subjectId: string;
   month: string;
   subscriptionFee: number;
   perLessonFee: number;
@@ -46,8 +57,7 @@ export async function upsertFee(data: {
     throw new AppError(400, 'INVALID_MONTH', 'Invalid month format (YYYY-MM)');
   }
 
-  const level = await prisma.level.findUnique({ where: { id: data.levelId } });
-  if (!level) throw new AppError(404, 'LEVEL_NOT_FOUND', 'Level not found');
+  await assertLevelSubject(data.levelId, data.subjectId);
 
   const currentMonth = getCurrentMonth();
 
@@ -56,30 +66,15 @@ export async function upsertFee(data: {
     throw new AppError(400, 'PAST_MONTH_FEES', 'Cannot set fees for past months');
   }
 
-  // BR-17.4: Cannot edit if non-voided charges exist for this level+month
-  // Resolve active student combinations for data.month
-  const matchingStudents = await prisma.$queryRaw<{ studentId: string }[]>`
-    SELECT "studentId"
-    FROM (
-      SELECT DISTINCT ON ("studentId") "studentId", "levelId"
-      FROM "student_combination_history"
-      WHERE "month" <= ${data.month}
-      ORDER BY "studentId", "month" DESC
-    ) sub
-    WHERE "levelId" = ${data.levelId}
-  `;
-  const studentIds = matchingStudents.map((s) => s.studentId);
-
-  const frozenChargeCount =
-    studentIds.length > 0
-      ? await prisma.charge.count({
-          where: {
-            billedMonth: data.month,
-            status: { not: 'VOIDED' },
-            studentId: { in: studentIds },
-          },
-        })
-      : 0;
+  // BR-17.4: Cannot edit if non-voided charges exist for this level+subject+month
+  const frozenChargeCount = await prisma.charge.count({
+    where: {
+      billedMonth: data.month,
+      levelId: data.levelId,
+      subjectId: data.subjectId,
+      status: { not: 'VOIDED' },
+    },
+  });
 
   if (frozenChargeCount > 0) {
     throw new AppError(
@@ -90,24 +85,32 @@ export async function upsertFee(data: {
   }
 
   return prisma.fee.upsert({
-    where: { levelId_month: { levelId: data.levelId, month: data.month } },
+    where: {
+      levelId_subjectId_month: {
+        levelId: data.levelId,
+        subjectId: data.subjectId,
+        month: data.month,
+      },
+    },
     update: {
       subscriptionFee: data.subscriptionFee,
       perLessonFee: data.perLessonFee,
     },
     create: {
       levelId: data.levelId,
+      subjectId: data.subjectId,
       month: data.month,
       subscriptionFee: data.subscriptionFee,
       perLessonFee: data.perLessonFee,
     },
+    include: { subject: true, level: true },
   });
 }
 
 // ---------------------------------------------------------------------------
-// Get a specific fee record (or effective fee) for level+month
+// Get a specific fee record (or effective fee) for level+subject+month
 // ---------------------------------------------------------------------------
-export async function getFeeForMonth(levelId: string, month: string) {
+export async function getFeeForMonth(levelId: string, subjectId: string, month: string) {
   if (!isMonthValid(month)) {
     throw new AppError(400, 'INVALID_MONTH', 'Invalid month format (YYYY-MM)');
   }
@@ -115,6 +118,5 @@ export async function getFeeForMonth(levelId: string, month: string) {
   const level = await prisma.level.findUnique({ where: { id: levelId } });
   if (!level) throw new AppError(404, 'LEVEL_NOT_FOUND', 'Level not found');
 
-  const fee = await getEffectiveFee(levelId, month);
-  return fee;
+  return getEffectiveFee(levelId, subjectId, month);
 }

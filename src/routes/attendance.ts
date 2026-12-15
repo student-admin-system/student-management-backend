@@ -14,6 +14,7 @@ const recordAttendanceSchema = z.object({
   studentId: z.string().uuid('Invalid student ID'),
   lessonDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD'),
   levelId: z.string().uuid('Invalid level ID'),
+  subjectId: z.string().uuid('Invalid subject ID'),
   billingAction: z.enum([
     'PAY_PER_LESSON',
     'ATTEND_UNPAID',
@@ -23,15 +24,20 @@ const recordAttendanceSchema = z.object({
   paidForLesson: z.boolean().optional(),
 });
 
-// GET /api/attendance/lesson?levelId=...&date=...
+// GET /api/attendance/lesson?levelId=...&subjectId=...&date=...
 router.get('/lesson', async (req, res, next) => {
   try {
     const levelId = req.query.levelId as string;
+    const subjectId = req.query.subjectId as string;
     const date = req.query.date as string;
-    if (!levelId || !date) {
-      throw new AppError(400, 'MISSING_PARAMS', 'levelId and date query parameters are required');
+    if (!levelId || !subjectId || !date) {
+      throw new AppError(
+        400,
+        'MISSING_PARAMS',
+        'levelId, subjectId and date query parameters are required'
+      );
     }
-    const result = await attendanceService.getLessonAttendance(levelId, date);
+    const result = await attendanceService.getLessonAttendance(levelId, subjectId, date);
     res.json(result);
   } catch (error) {
     next(error);
@@ -45,6 +51,7 @@ router.get('/student/:studentId', async (req, res, next) => {
       req.params.studentId as string,
       {
         month: req.query.month as string | undefined,
+        subjectId: req.query.subjectId as string | undefined,
         page: req.query.page as string | undefined,
         pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
       }

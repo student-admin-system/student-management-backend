@@ -21,6 +21,8 @@ router.get('/', async (req, res, next) => {
       billedMonth: req.query.billedMonth as string | undefined,
       status: req.query.status as ChargeStatus | undefined,
       type: req.query.type as ChargeType | undefined,
+      levelId: req.query.levelId as string | undefined,
+      subjectId: req.query.subjectId as string | undefined,
     });
     res.json(charges);
   } catch (error) {

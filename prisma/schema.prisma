@@ -63,33 +63,58 @@ model Subject {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  levels    Level[]
-  exams     Exam[]
+  levelSubjects  LevelSubject[]
+  enrollments    StudentSubjectEnrollment[]
+  fees           Fee[]
+  lessons        Lesson[]
+  billingStates  MonthlyBillingState[]
+  charges        Charge[]
+  paymentGroups  PaymentGroup[]
+  exams          Exam[]
 
   @@map("subjects")
 }
 
+/// A shared stage/grade (e.g. "الصف الأول") that can offer multiple subjects.
 model Level {
   id        String   @id @default(uuid())
-  subjectId String
-  name      String
+  name      String   @unique
   isActive  Boolean  @default(true)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  subject   Subject  @relation(fields: [subjectId], references: [id], onDelete: Restrict)
-  fees      Fee[]
-  lessons   Lesson[]
-  combinationHistories StudentCombinationHistory[]
-  exams     Exam[]
+  levelSubjects LevelSubject[]
+  histories     StudentLevelHistory[]
+  enrollments   StudentSubjectEnrollment[]
+  students      Student[]
+  fees          Fee[]
+  lessons       Lesson[]
+  exams         Exam[]
+  charges       Charge[]
 
-  @@unique([subjectId, name])
   @@map("levels")
+}
+
+/// Links a level to a subject offered within that level.
+model LevelSubject {
+  id        String   @id @default(uuid())
+  levelId   String
+  subjectId String
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  level   Level   @relation(fields: [levelId], references: [id], onDelete: Restrict)
+  subject Subject @relation(fields: [subjectId], references: [id], onDelete: Restrict)
+
+  @@unique([levelId, subjectId])
+  @@map("level_subjects")
 }
 
 model Fee {
   id              String   @id @default(uuid())
   levelId         String
+  subjectId       String
   month           String   // Format: YYYY-MM
   subscriptionFee Decimal  @db.Decimal(10, 2)
   perLessonFee    Decimal  @db.Decimal(10, 2)
@@ -97,8 +122,9 @@ model Fee {
   updatedAt       DateTime @updatedAt
 
   level           Level    @relation(fields: [levelId], references: [id], onDelete: Restrict)
+  subject         Subject  @relation(fields: [subjectId], references: [id], onDelete: Restrict)
 
-  @@unique([levelId, month])
+  @@unique([levelId, subjectId, month])
   @@map("fees")
 }
 
@@ -115,23 +141,29 @@ model Student {
   notes          String?
   status         StudentStatus          @default(ACTIVE)
   deletedAt      DateTime?
+  levelId        String?
   createdAt      DateTime               @default(now())
   updatedAt      DateTime               @updatedAt
 
-  combinationHistories StudentCombinationHistory[]
+  level                Level?                        @relation(fields: [levelId], references: [id], onDelete: Restrict)
+  levelHistories       StudentLevelHistory[]
+  subjectEnrollments   StudentSubjectEnrollment[]
   statusHistories      StudentStatusHistory[]
   billingStates        MonthlyBillingState[]
   attendances          Attendance[]
   charges              Charge[]
   payments             Payment[]
   paymentGroups        PaymentGroup[]
-  examResults     ExamResult[]
+  examResults          ExamResult[]
 
   @@index([normalizedName])
+  @@index([levelId])
   @@map("students")
 }
 
-model StudentCombinationHistory {
+/// Monthly record of the student's single level (stage). A student never has
+/// more than one level per month.
+model StudentLevelHistory {
   id        String   @id @default(uuid())
   studentId String
   levelId   String
@@ -142,7 +174,32 @@ model StudentCombinationHistory {
   level     Level    @relation(fields: [levelId], references: [id], onDelete: Restrict)
 
   @@unique([studentId, month])
-  @@map("student_combination_history")
+  @@map("student_level_history")
+}
+
+/// Enrollment of a student in one subject offered by their single level.
+/// `month` is the start month; `endedMonth` marks removal so historical months
+/// remain accurate. The per-subject number is stable for (level, subject).
+model StudentSubjectEnrollment {
+  id                   String   @id @default(uuid())
+  studentId            String
+  levelId              String
+  subjectId            String
+  month                String   // Format: YYYY-MM (start month)
+  endedMonth           String?  // Format: YYYY-MM (last covered month, null = ongoing)
+  subjectStudentNumber Int
+  isActive             Boolean  @default(true)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  level   Level   @relation(fields: [levelId], references: [id], onDelete: Restrict)
+  subject Subject @relation(fields: [subjectId], references: [id], onDelete: Restrict)
+
+  @@unique([studentId, subjectId, month])
+  @@unique([levelId, subjectId, subjectStudentNumber])
+  @@index([studentId, month])
+  @@map("student_subject_enrollments")
 }
 
 model StudentStatusHistory {
@@ -160,14 +217,16 @@ model StudentStatusHistory {
 model Lesson {
   id        String       @id @default(uuid())
   levelId   String
+  subjectId String
   date      String       // Format: YYYY-MM-DD
   createdAt DateTime     @default(now())
   updatedAt DateTime     @updatedAt
 
   level       Level        @relation(fields: [levelId], references: [id], onDelete: Restrict)
+  subject     Subject      @relation(fields: [subjectId], references: [id], onDelete: Restrict)
   attendances Attendance[]
 
-  @@unique([levelId, date]) // BR-15: At most one lesson per combination per date
+  @@unique([levelId, subjectId, date]) // BR-15: At most one lesson per level+subject per date
   @@map("lessons")
 }
 
@@ -230,6 +289,7 @@ model Attendance {
 model MonthlyBillingState {
   id          String        @id @default(uuid())
   studentId   String
+  subjectId   String
   month       String        // Format: YYYY-MM
   method      BillingMethod
   isConfirmed Boolean       @default(false)
@@ -238,14 +298,17 @@ model MonthlyBillingState {
   updatedAt   DateTime      @updatedAt
 
   student     Student       @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  subject     Subject       @relation(fields: [subjectId], references: [id], onDelete: Restrict)
 
-  @@unique([studentId, month])
+  @@unique([studentId, subjectId, month])
   @@map("monthly_billing_states")
 }
 
 model Charge {
   id           String       @id @default(uuid())
   studentId    String
+  levelId      String?
+  subjectId    String?
   billedMonth  String       // Format: YYYY-MM
   type         ChargeType
   amount       Decimal      @db.Decimal(10, 2)
@@ -258,15 +321,20 @@ model Charge {
   updatedAt    DateTime     @updatedAt
 
   student      Student      @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  level        Level?       @relation(fields: [levelId], references: [id], onDelete: Restrict)
+  subject      Subject?     @relation(fields: [subjectId], references: [id], onDelete: Restrict)
   attendance   Attendance?  @relation(fields: [attendanceId], references: [id], onDelete: SetNull)
   payments     Payment[]
 
+  @@index([studentId, subjectId, billedMonth])
+  @@index([levelId, subjectId, billedMonth])
   @@map("charges")
 }
 
 model PaymentGroup {
   id             String    @id @default(uuid())
   studentId      String
+  subjectId      String?
   receivedOn     String    // Format: YYYY-MM-DD
   entryTimestamp DateTime  @default(now())
   recordedById   String
@@ -277,6 +345,7 @@ model PaymentGroup {
   updatedAt      DateTime  @updatedAt
 
   student        Student   @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  subject        Subject?  @relation(fields: [subjectId], references: [id], onDelete: Restrict)
   recordedBy     User      @relation(fields: [recordedById], references: [id], onDelete: Restrict)
   payments       Payment[]
 

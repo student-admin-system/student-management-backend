@@ -10,16 +10,23 @@ const router = Router();
 
 router.use(authenticate);
 
-const registerStudentSchema = z.object({
-  fullName: z.string().min(1, 'Full name is required'),
-  enrollmentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD'),
-  levelId: z.string().uuid('Invalid level ID'),
-  studentPhone: z.string().optional(),
-  guardianName: z.string().optional(),
-  guardianPhone: z.string().optional(),
-  school: z.string().optional(),
-  notes: z.string().optional(),
-});
+const registerStudentSchema = z
+  .object({
+    fullName: z.string().min(1, 'Full name is required'),
+    enrollmentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD'),
+    levelId: z.string().uuid('Invalid level ID'),
+    subjectIds: z.array(z.string().uuid('Invalid subject ID')).optional(),
+    subjectId: z.string().uuid('Invalid subject ID').optional(),
+    studentPhone: z.string().optional(),
+    guardianName: z.string().optional(),
+    guardianPhone: z.string().optional(),
+    school: z.string().optional(),
+    notes: z.string().optional(),
+  })
+  .refine(
+    (data) => (data.subjectIds && data.subjectIds.length > 0) || !!data.subjectId,
+    { message: 'At least one subject must be selected', path: ['subjectIds'] }
+  );
 
 const updateStudentSchema = z.object({
   fullName: z.string().min(1).optional(),
@@ -33,6 +40,11 @@ const updateStudentSchema = z.object({
 
 const changeStatusSchema = z.object({
   status: z.nativeEnum(StudentStatus),
+});
+
+const subjectEnrollmentSchema = z.object({
+  subjectId: z.string().uuid('Invalid subject ID'),
+  month: z.string().regex(/^\d{4}-\d{2}$/, 'Month must be YYYY-MM').optional(),
 });
 
 // GET /api/students - Search / List
@@ -67,6 +79,40 @@ router.post('/', validateBody(registerStudentSchema), async (req, res, next) => 
     const authReq = req as AuthenticatedRequest;
     const result = await studentService.registerStudent(req.body, authReq.user!.id);
     res.status(201).json(result);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// POST /api/students/:id/subjects - Add subject enrollment (Admin only)
+router.post(
+  '/:id/subjects',
+  requireAdmin,
+  validateBody(subjectEnrollmentSchema),
+  async (req, res, next) => {
+    try {
+      const enrollment = await studentService.addStudentSubject(
+        req.params.id as string,
+        req.body.subjectId,
+        req.body.month
+      );
+      res.status(201).json(enrollment);
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+// DELETE /api/students/:id/subjects/:subjectId - Remove subject enrollment (Admin only)
+router.delete('/:id/subjects/:subjectId', requireAdmin, async (req, res, next) => {
+  try {
+    const month = (req.query.month as string | undefined) || undefined;
+    const enrollment = await studentService.removeStudentSubject(
+      req.params.id as string,
+      req.params.subjectId as string,
+      month
+    );
+    res.json(enrollment);
   } catch (error) {
     next(error);
   }

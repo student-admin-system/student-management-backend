@@ -22,26 +22,43 @@ describe('Parent inquiry by phone', () => {
     subjectId = subject.id;
 
     const level = await prisma.level.create({
-      data: { subjectId, name: `Parent Inquiry Level ${suffix}` },
+      data: { name: `Parent Inquiry Level ${suffix}` },
     });
     levelId = level.id;
+    await prisma.levelSubject.create({ data: { levelId, subjectId } });
 
     const student = await prisma.student.create({
       data: {
         fullName: `Parent Inquiry Student ${suffix}`,
         enrollmentDate: '2020-01-01',
         guardianPhone: phone,
+        levelId,
+        levelHistories: {
+          create: { levelId, month: '2020-01' },
+        },
+        subjectEnrollments: {
+          create: {
+            levelId,
+            subjectId,
+            month: '2020-01',
+            subjectStudentNumber: 1,
+          },
+        },
         statusHistories: {
           create: { status: 'ACTIVE', effectiveDate: '2020-01-01' },
         },
-        combinationHistories: {
-          create: { levelId, month: '2020-01' },
-        },
         billingStates: {
-          create: { month: getCurrentMonth(), method: 'SUBSCRIPTION', isConfirmed: true },
+          create: {
+            subjectId,
+            month: getCurrentMonth(),
+            method: 'SUBSCRIPTION',
+            isConfirmed: true,
+          },
         },
         charges: {
           create: {
+            levelId,
+            subjectId,
             billedMonth: getCurrentMonth(),
             type: 'SUBSCRIPTION',
             amount: 250,
@@ -66,6 +83,8 @@ describe('Parent inquiry by phone', () => {
     const previousMonthCharge = await prisma.charge.create({
       data: {
         studentId,
+        levelId,
+        subjectId,
         billedMonth: getPreviousMonth(getCurrentMonth()),
         type: 'SUBSCRIPTION',
         amount: 300,
@@ -76,6 +95,7 @@ describe('Parent inquiry by phone', () => {
     const paymentGroup = await prisma.paymentGroup.create({
       data: {
         studentId,
+        subjectId,
         receivedOn: getCairoToday(),
         recordedById: userId,
         totalAmount: 50,
@@ -93,7 +113,7 @@ describe('Parent inquiry by phone', () => {
     });
 
     const lesson = await prisma.lesson.create({
-      data: { levelId, date: getCairoToday() },
+      data: { levelId, subjectId, date: getCairoToday() },
     });
     lessonId = lesson.id;
 
@@ -119,7 +139,10 @@ describe('Parent inquiry by phone', () => {
       await prisma.charge.deleteMany({ where: { studentId } });
     }
     if (studentId) await prisma.student.deleteMany({ where: { id: studentId } });
-    if (levelId) await prisma.level.deleteMany({ where: { id: levelId } });
+    if (levelId) {
+      await prisma.levelSubject.deleteMany({ where: { levelId } });
+      await prisma.level.deleteMany({ where: { id: levelId } });
+    }
     if (subjectId) await prisma.subject.deleteMany({ where: { id: subjectId } });
     if (userId) await prisma.user.deleteMany({ where: { id: userId } });
     await prisma.$disconnect();

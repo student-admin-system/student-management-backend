@@ -3,7 +3,6 @@ import { z } from 'zod';
 import * as billingService from '../services/billingService';
 import { authenticate, requireAdmin, requireAdminOrAssistant } from '../middleware/auth';
 import { validateBody } from '../middleware/validateRequest';
-import { AppError } from '../middleware/errorHandler';
 import { BillingMethod } from '@prisma/client';
 import { getCurrentMonth } from '../utils/date';
 
@@ -16,6 +15,7 @@ const confirmBillingSchema = z.object({
   confirmations: z.array(
     z.object({
       studentId: z.string().uuid('Invalid student ID'),
+      subjectId: z.string().uuid('Invalid subject ID'),
       method: z.nativeEnum(BillingMethod),
     })
   ).min(1, 'At least one student confirmation is required'),
@@ -23,11 +23,13 @@ const confirmBillingSchema = z.object({
 
 const reopenBillingSchema = z.object({
   studentId: z.string().uuid('Invalid student ID'),
+  subjectId: z.string().uuid('Invalid subject ID').optional(),
   month: z.string().regex(/^\d{4}-\d{2}$/, 'Month must be YYYY-MM'),
 });
 
 const changeMethodSchema = z.object({
   studentId: z.string().uuid('Invalid student ID'),
+  subjectId: z.string().uuid('Invalid subject ID'),
   method: z.nativeEnum(BillingMethod),
 });
 
@@ -70,6 +72,7 @@ router.patch('/method', requireAdminOrAssistant, validateBody(changeMethodSchema
   try {
     const result = await billingService.changeCurrentMonthlyBillingMethod(
       req.body.studentId,
+      req.body.subjectId,
       req.body.method
     );
     res.json(result);
@@ -81,7 +84,11 @@ router.patch('/method', requireAdminOrAssistant, validateBody(changeMethodSchema
 // POST /api/billing/reopen (Admin only)
 router.post('/reopen', requireAdmin, validateBody(reopenBillingSchema), async (req, res, next) => {
   try {
-    const result = await billingService.reopenMonthlyBilling(req.body.studentId, req.body.month);
+    const result = await billingService.reopenMonthlyBilling(
+      req.body.studentId,
+      req.body.month,
+      req.body.subjectId
+    );
     res.json(result);
   } catch (error) {
     next(error);

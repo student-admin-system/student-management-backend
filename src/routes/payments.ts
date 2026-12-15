@@ -18,6 +18,7 @@ const createPaymentGroupSchema = z.object({
 
 const createSubscriptionPaymentSchema = z.object({
   studentId: z.string().uuid('Invalid student ID'),
+  subjectId: z.string().uuid('Invalid subject ID'),
   month: z.string().regex(/^\d{4}-\d{2}$/, 'Month must be YYYY-MM'),
   receivedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD').optional(),
 });
@@ -30,7 +31,8 @@ router.get('/', async (req, res, next) => {
       throw new AppError(403, 'FORBIDDEN', 'Assistants must specify studentId to view payments');
     }
     const studentId = req.query.studentId as string | undefined;
-    const paymentGroups = await paymentService.listPaymentGroups(studentId);
+    const subjectId = req.query.subjectId as string | undefined;
+    const paymentGroups = await paymentService.listPaymentGroups(studentId, subjectId);
     res.json(paymentGroups);
   } catch (error) {
     next(error);

@@ -7,7 +7,28 @@ export interface ListChargesParams {
   billedMonth?: string;
   status?: ChargeStatus;
   type?: ChargeType;
+  levelId?: string;
+  subjectId?: string;
 }
+
+const chargeInclude = {
+  level: { select: { id: true, name: true } },
+  subject: { select: { id: true, name: true } },
+  attendance: {
+    include: {
+      lesson: {
+        include: {
+          level: { select: { id: true, name: true } },
+          subject: { select: { id: true, name: true } },
+        },
+      },
+    },
+  },
+  payments: {
+    where: { isVoided: false },
+    take: 1,
+  },
+} as const;
 
 export async function listCharges(params: ListChargesParams) {
   const where: any = {};
@@ -15,6 +36,8 @@ export async function listCharges(params: ListChargesParams) {
   if (params.billedMonth) where.billedMonth = params.billedMonth;
   if (params.status) where.status = params.status;
   if (params.type) where.type = params.type;
+  if (params.levelId) where.levelId = params.levelId;
+  if (params.subjectId) where.subjectId = params.subjectId;
 
   const charges = await prisma.charge.findMany({
     where,
@@ -27,27 +50,15 @@ export async function listCharges(params: ListChargesParams) {
           deletedAt: true,
         },
       },
-      attendance: {
-        include: {
-          lesson: {
-            include: {
-              level: {
-                include: { subject: true },
-              },
-            },
-          },
-        },
-      },
-      payments: {
-        where: { isVoided: false },
-        take: 1,
-      },
+      ...chargeInclude,
     },
     orderBy: { createdAt: 'desc' },
   });
 
   return charges.map((c) => ({
     ...c,
+    subjectName: c.subject?.name ?? null,
+    levelName: c.level?.name ?? null,
     payment: c.payments[0] ?? null,
   }));
 }
@@ -57,21 +68,7 @@ export async function getChargeById(id: string) {
     where: { id },
     include: {
       student: true,
-      attendance: {
-        include: {
-          lesson: {
-            include: {
-              level: {
-                include: { subject: true },
-              },
-            },
-          },
-        },
-      },
-      payments: {
-        where: { isVoided: false },
-        take: 1,
-      },
+      ...chargeInclude,
     },
   });
 
@@ -81,6 +78,8 @@ export async function getChargeById(id: string) {
 
   return {
     ...charge,
+    subjectName: charge.subject?.name ?? null,
+    levelName: charge.level?.name ?? null,
     payment: charge.payments[0] ?? null,
   };
 }
@@ -88,7 +87,8 @@ export async function getChargeById(id: string) {
 /**
  * Waive an unpaid charge (BR-22).
  * Admins and assistants can waive an entire Unpaid charge.
- * State becomes WAIVED.
+ * State becomes WAIVED. Waivers are per charge, so each subject's subscription
+ * is waived independently.
  */
 export async function waiveCharge(chargeId: string, requestingRole: Role) {
   if (requestingRole !== Role.ADMIN && requestingRole !== Role.ASSISTANT) {

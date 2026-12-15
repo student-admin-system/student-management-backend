@@ -290,6 +290,7 @@ describe('Security, Authentication, and RBAC Audit Test Suite', () => {
         .set('Authorization', `Bearer ${assistantToken}`)
         .send({
           studentId: '00000000-0000-0000-0000-000000000000',
+          subjectId: '00000000-0000-0000-0000-000000000000',
           method: 'SUBSCRIPTION',
         });
       expect(res.status).toBe(404);

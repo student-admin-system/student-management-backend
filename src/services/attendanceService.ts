@@ -13,6 +13,12 @@ import {
 import { getEffectiveFee } from './feeService';
 import { Prisma } from '@prisma/client';
 import { buildPaginatedResponse, parsePagination } from '../utils/pagination';
+import {
+  activeEnrollmentWhere,
+  assertStudentEnrolledInSubject,
+  enrollmentCoverageWhere,
+  getStudentLevelForMonth,
+} from './enrollmentService';
 
 // ---------------------------------------------------------------------------
 // Types & Helpers
@@ -28,24 +34,10 @@ export interface RecordAttendanceInput {
   studentId: string;
   lessonDate: string; // YYYY-MM-DD
   levelId: string;
+  subjectId: string;
   billingAction?: BillingAction;
   paidForLesson?: boolean; // backwards compatibility alias for PAY_PER_LESSON
   recordedById: string;
-}
-
-/** Get a student's combination (levelId) for a given month. */
-async function getStudentLevelForMonth(
-  studentId: string,
-  month: string
-): Promise<string | null> {
-  const history = await prisma.studentCombinationHistory.findFirst({
-    where: {
-      studentId,
-      month: { lte: month },
-    },
-    orderBy: { month: 'desc' },
-  });
-  return history?.levelId ?? null;
 }
 
 /** Check if student was Active on a given date (YYYY-MM-DD). */
@@ -62,12 +54,17 @@ async function wasStudentActiveOnDate(studentId: string, date: string): Promise<
   return statusEntry.status === 'ACTIVE';
 }
 
-/** Compute dynamic sequential lesson number within the Gregorian month for a level */
-export async function getMonthlyLessonNumber(levelId: string, date: string): Promise<number> {
+/** Compute dynamic sequential lesson number within the month for level+subject */
+export async function getMonthlyLessonNumber(
+  levelId: string,
+  subjectId: string,
+  date: string
+): Promise<number> {
   const month = getMonthFromDate(date);
   const count = await prisma.lesson.count({
     where: {
       levelId,
+      subjectId,
       date: {
         gte: `${month}-01`,
         lte: date,
@@ -83,8 +80,7 @@ export async function getMonthlyLessonNumber(levelId: string, date: string): Pro
 
 export async function recordAttendance(data: RecordAttendanceInput) {
   const today = getCairoToday();
-  const currentMonth = getCurrentMonth();
-  const previousMonth = getPreviousMonth(currentMonth);
+  const previousMonth = getPreviousMonth(getCurrentMonth());
 
   // BR-18.1: No future dates
   if (compareDates(data.lessonDate, today) > 0) {
@@ -104,7 +100,14 @@ export async function recordAttendance(data: RecordAttendanceInput) {
   // Load student
   const student = await prisma.student.findUnique({
     where: { id: data.studentId },
-    select: { id: true, fullName: true, status: true, enrollmentDate: true, deletedAt: true },
+    select: {
+      id: true,
+      fullName: true,
+      status: true,
+      enrollmentDate: true,
+      deletedAt: true,
+      levelId: true,
+    },
   });
   if (!student) throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
   if (student.deletedAt) {
@@ -135,53 +138,65 @@ export async function recordAttendance(data: RecordAttendanceInput) {
     );
   }
 
-  // BR-13: Combination must match student's combination for the lesson month
+  // BR-13: Student must belong to the lesson's single level for that month.
   const studentLevelId = await getStudentLevelForMonth(student.id, lessonMonth);
   if (!studentLevelId) {
     throw new AppError(
       400,
       'NO_COMBINATION',
-      'Student has no combination assigned for this month'
+      'Student has no level assigned for this month'
     );
   }
 
   if (studentLevelId !== data.levelId) {
     const [studentLevel, lessonLevel] = await Promise.all([
-      prisma.level.findUnique({ where: { id: studentLevelId }, include: { subject: true } }),
-      prisma.level.findUnique({ where: { id: data.levelId }, include: { subject: true } }),
+      prisma.level.findUnique({ where: { id: studentLevelId } }),
+      prisma.level.findUnique({ where: { id: data.levelId } }),
     ]);
-    const studentCombo = studentLevel
-      ? `${studentLevel.subject.name} - ${studentLevel.name}`
-      : studentLevelId;
-    const lessonCombo = lessonLevel
-      ? `${lessonLevel.subject.name} - ${lessonLevel.name}`
-      : data.levelId;
     throw new AppError(
       400,
       'COMBINATION_MISMATCH',
-      `Student's combination (${studentCombo}) does not match the lesson's combination (${lessonCombo})`
+      `Student's level (${studentLevel?.name ?? studentLevelId}) does not match the lesson's level (${lessonLevel?.name ?? data.levelId})`
     );
   }
 
-  // Find or create lesson (BR-15: unique by levelId + date)
-  let lesson: { id: string; levelId: string; date: string } | null;
+  // Multi-subject: student must be enrolled in the lesson's subject.
+  await assertStudentEnrolledInSubject(
+    student.id,
+    data.levelId,
+    data.subjectId,
+    lessonMonth
+  );
+
+  // Find or create lesson (unique by levelId + subjectId + date)
+  let lesson: { id: string; levelId: string; subjectId: string; date: string } | null;
   if (data.lessonDate === today) {
-    // Today: create or fetch existing lesson
     lesson = await prisma.lesson.upsert({
-      where: { levelId_date: { levelId: data.levelId, date: data.lessonDate } },
+      where: {
+        levelId_subjectId_date: {
+          levelId: data.levelId,
+          subjectId: data.subjectId,
+          date: data.lessonDate,
+        },
+      },
       update: {},
-      create: { levelId: data.levelId, date: data.lessonDate },
+      create: { levelId: data.levelId, subjectId: data.subjectId, date: data.lessonDate },
     });
   } else {
-    // Past date: lesson must already exist — never create retroactively
     lesson = await prisma.lesson.findUnique({
-      where: { levelId_date: { levelId: data.levelId, date: data.lessonDate } },
+      where: {
+        levelId_subjectId_date: {
+          levelId: data.levelId,
+          subjectId: data.subjectId,
+          date: data.lessonDate,
+        },
+      },
     });
     if (!lesson) {
       throw new AppError(
         400,
         'NO_LESSON_ON_DATE',
-        'لا توجد حصة لهذا المستوى في التاريخ المحدد. لا يمكن تسجيل الحضور.'
+        'لا توجد حصة لهذه المادة في هذا المستوى بالتاريخ المحدد. لا يمكن تسجيل الحضور.'
       );
     }
   }
@@ -204,7 +219,6 @@ export async function recordAttendance(data: RecordAttendanceInput) {
   }
 
   // Determine effective billing action (BR-02 in v2.0)
-  // Default is 'PAY_PER_LESSON' unless specified
   let resolvedAction: BillingAction = 'PAY_PER_LESSON';
   if (data.billingAction) {
     resolvedAction = data.billingAction;
@@ -212,25 +226,28 @@ export async function recordAttendance(data: RecordAttendanceInput) {
     resolvedAction = 'ATTEND_UNPAID';
   }
 
-  // Atomic transaction: Attendance + Billing/Payment
+  // Atomic transaction: Attendance + Billing/Payment (per subject)
   const result = await prisma.$transaction(async (tx) => {
-    // 1. Create Attendance record
     const att = await tx.attendance.create({
       data: {
         studentId: student.id,
-        lessonId: lesson.id,
+        lessonId: lesson!.id,
         recordedById: data.recordedById,
       },
     });
 
-    // 2. Fetch fees for combination and month
-    const fee = await getEffectiveFee(data.levelId, lessonMonth);
+    const fee = await getEffectiveFee(data.levelId, data.subjectId, lessonMonth);
     const perLessonFee = fee ? fee.perLessonFee : new Prisma.Decimal(0);
     const subscriptionFee = fee ? fee.subscriptionFee : new Prisma.Decimal(0);
 
-    // 3. Check monthly billing state
     let billingState = await tx.monthlyBillingState.findUnique({
-      where: { studentId_month: { studentId: student.id, month: lessonMonth } },
+      where: {
+        studentId_subjectId_month: {
+          studentId: student.id,
+          subjectId: data.subjectId,
+          month: lessonMonth,
+        },
+      },
     });
 
     let billingResult:
@@ -246,11 +263,60 @@ export async function recordAttendance(data: RecordAttendanceInput) {
     let note: string | null = null;
     const entryTimestamp = new Date();
 
+    const upsertBillingState = async (
+      method: 'SUBSCRIPTION' | 'PER_LESSON'
+    ) => {
+      await tx.monthlyBillingState.upsert({
+        where: {
+          studentId_subjectId_month: {
+            studentId: student.id,
+            subjectId: data.subjectId,
+            month: lessonMonth,
+          },
+        },
+        update: { method, isConfirmed: true, confirmedAt: entryTimestamp },
+        create: {
+          studentId: student.id,
+          subjectId: data.subjectId,
+          month: lessonMonth,
+          method,
+          isConfirmed: true,
+          confirmedAt: entryTimestamp,
+        },
+      });
+    };
+
+    const createPaymentForCharge = async (charge: any, amount: Prisma.Decimal) => {
+      paymentGroupRecord = await tx.paymentGroup.create({
+        data: {
+          studentId: student.id,
+          subjectId: data.subjectId,
+          receivedOn: data.lessonDate,
+          entryTimestamp,
+          recordedById: data.recordedById,
+          totalAmount: amount,
+        },
+      });
+
+      paymentRecord = await tx.payment.create({
+        data: {
+          paymentGroupId: paymentGroupRecord.id,
+          studentId: student.id,
+          chargeId: charge.id,
+          amount,
+          receivedOn: data.lessonDate,
+          entryTimestamp,
+          recordedById: data.recordedById,
+        },
+      });
+    };
+
     if (!billingState || !billingState.isConfirmed) {
       if (resolvedAction === 'PAY_SUBSCRIPTION' || resolvedAction === 'DEFER_SUBSCRIPTION') {
         const waivedSubscriptionCharge = await tx.charge.findFirst({
           where: {
             studentId: student.id,
+            subjectId: data.subjectId,
             billedMonth: lessonMonth,
             type: 'SUBSCRIPTION',
             status: 'WAIVED',
@@ -261,32 +327,19 @@ export async function recordAttendance(data: RecordAttendanceInput) {
           throw new AppError(
             400,
             'SUBSCRIPTION_WAIVED',
-            `تم إعفاء اشتراك هذا الشهر (${lessonMonth})، ولا يمكن تسجيل سداد له أو إنشاء مطالبة جديدة.`
+            `تم إعفاء اشتراك هذه المادة لهذا الشهر (${lessonMonth})، ولا يمكن تسجيل سداد له أو إنشاء مطالبة جديدة.`
           );
         }
       }
 
-      // ---------------------------------------------------------------------
-      // Case 1: First attendance in month (BR-02.1)
-      // ---------------------------------------------------------------------
       if (resolvedAction === 'PAY_SUBSCRIPTION') {
-        // Lock to SUBSCRIPTION
-        await tx.monthlyBillingState.upsert({
-          where: { studentId_month: { studentId: student.id, month: lessonMonth } },
-          update: { method: 'SUBSCRIPTION', isConfirmed: true, confirmedAt: entryTimestamp },
-          create: {
-            studentId: student.id,
-            month: lessonMonth,
-            method: 'SUBSCRIPTION',
-            isConfirmed: true,
-            confirmedAt: entryTimestamp,
-          },
-        });
+        await upsertBillingState('SUBSCRIPTION');
 
-        // Create PAID Subscription charge
         chargeRecord = await tx.charge.create({
           data: {
             studentId: student.id,
+            levelId: data.levelId,
+            subjectId: data.subjectId,
             billedMonth: lessonMonth,
             type: 'SUBSCRIPTION',
             amount: subscriptionFee,
@@ -295,47 +348,18 @@ export async function recordAttendance(data: RecordAttendanceInput) {
           },
         });
 
-        // Create PaymentGroup & Payment atomically
-        paymentGroupRecord = await tx.paymentGroup.create({
-          data: {
-            studentId: student.id,
-            receivedOn: data.lessonDate,
-            entryTimestamp,
-            recordedById: data.recordedById,
-            totalAmount: subscriptionFee,
-          },
-        });
-
-        paymentRecord = await tx.payment.create({
-          data: {
-            paymentGroupId: paymentGroupRecord.id,
-            studentId: student.id,
-            chargeId: chargeRecord.id,
-            amount: subscriptionFee,
-            receivedOn: data.lessonDate,
-            entryTimestamp,
-            recordedById: data.recordedById,
-          },
-        });
+        await createPaymentForCharge(chargeRecord, subscriptionFee);
 
         billingResult = 'SUBSCRIPTION_PAID';
-        note = 'تم قفل الشهر بنظام الاشتراك الشهري وسداد الاشتراك مع تسجيل الحضور بنجاح.';
+        note = 'تم قفل الشهر لهذه المادة بنظام الاشتراك الشهري وسداد الاشتراك مع تسجيل الحضور بنجاح.';
       } else if (resolvedAction === 'DEFER_SUBSCRIPTION') {
-        await tx.monthlyBillingState.upsert({
-          where: { studentId_month: { studentId: student.id, month: lessonMonth } },
-          update: { method: 'SUBSCRIPTION', isConfirmed: true, confirmedAt: entryTimestamp },
-          create: {
-            studentId: student.id,
-            month: lessonMonth,
-            method: 'SUBSCRIPTION',
-            isConfirmed: true,
-            confirmedAt: entryTimestamp,
-          },
-        });
+        await upsertBillingState('SUBSCRIPTION');
 
         chargeRecord = await tx.charge.create({
           data: {
             studentId: student.id,
+            levelId: data.levelId,
+            subjectId: data.subjectId,
             billedMonth: lessonMonth,
             type: 'SUBSCRIPTION',
             amount: subscriptionFee,
@@ -345,25 +369,15 @@ export async function recordAttendance(data: RecordAttendanceInput) {
         });
 
         billingResult = 'SUBSCRIPTION_UNPAID';
-        note = 'تم تسجيل الحضور وتثبيت الاشتراك الشهري كرسوم مستحقة دون تحصيل دفعة الآن.';
+        note = 'تم تسجيل الحضور وتثبيت الاشتراك الشهري لهذه المادة كرسوم مستحقة دون تحصيل دفعة الآن.';
       } else if (resolvedAction === 'ATTEND_UNPAID') {
-        // Lock to PER_LESSON
-        await tx.monthlyBillingState.upsert({
-          where: { studentId_month: { studentId: student.id, month: lessonMonth } },
-          update: { method: 'PER_LESSON', isConfirmed: true, confirmedAt: entryTimestamp },
-          create: {
-            studentId: student.id,
-            month: lessonMonth,
-            method: 'PER_LESSON',
-            isConfirmed: true,
-            confirmedAt: entryTimestamp,
-          },
-        });
+        await upsertBillingState('PER_LESSON');
 
-        // Create UNPAID Per-Lesson charge
         chargeRecord = await tx.charge.create({
           data: {
             studentId: student.id,
+            levelId: data.levelId,
+            subjectId: data.subjectId,
             billedMonth: lessonMonth,
             type: 'PER_LESSON',
             amount: perLessonFee,
@@ -374,26 +388,15 @@ export async function recordAttendance(data: RecordAttendanceInput) {
         });
 
         billingResult = 'CHARGE_CREATED';
-        note = 'تم قفل الشهر بنظام الحصة الواحدة وتسجيل الحضور، ورسم الحصة مستحق للدفع لاحقاً.';
+        note = 'تم قفل الشهر لهذه المادة بنظام الحصة الواحدة وتسجيل الحضور، ورسم الحصة مستحق للدفع لاحقاً.';
       } else {
-        // Default: PAY_PER_LESSON
-        // Lock to PER_LESSON
-        await tx.monthlyBillingState.upsert({
-          where: { studentId_month: { studentId: student.id, month: lessonMonth } },
-          update: { method: 'PER_LESSON', isConfirmed: true, confirmedAt: entryTimestamp },
-          create: {
-            studentId: student.id,
-            month: lessonMonth,
-            method: 'PER_LESSON',
-            isConfirmed: true,
-            confirmedAt: entryTimestamp,
-          },
-        });
+        await upsertBillingState('PER_LESSON');
 
-        // Create PAID Per-Lesson charge
         chargeRecord = await tx.charge.create({
           data: {
             studentId: student.id,
+            levelId: data.levelId,
+            subjectId: data.subjectId,
             billedMonth: lessonMonth,
             type: 'PER_LESSON',
             amount: perLessonFee,
@@ -403,94 +406,49 @@ export async function recordAttendance(data: RecordAttendanceInput) {
           },
         });
 
-        paymentGroupRecord = await tx.paymentGroup.create({
-          data: {
-            studentId: student.id,
-            receivedOn: data.lessonDate,
-            entryTimestamp,
-            recordedById: data.recordedById,
-            totalAmount: perLessonFee,
-          },
-        });
-
-        paymentRecord = await tx.payment.create({
-          data: {
-            paymentGroupId: paymentGroupRecord.id,
-            studentId: student.id,
-            chargeId: chargeRecord.id,
-            amount: perLessonFee,
-            receivedOn: data.lessonDate,
-            entryTimestamp,
-            recordedById: data.recordedById,
-          },
-        });
+        await createPaymentForCharge(chargeRecord, perLessonFee);
 
         billingResult = 'CHARGE_CREATED_AND_PAID';
         note = 'تم تسجيل الحضور وسداد رسوم الحصة فورياً بنجاح.';
       }
+    } else if (billingState.method === 'SUBSCRIPTION') {
+      billingResult = 'SUBSCRIPTION_COVERED';
+      note = 'الحصة مشمولة ضمن الاشتراك الشهري المسجل لهذه المادة.';
+    } else if (resolvedAction === 'ATTEND_UNPAID') {
+      chargeRecord = await tx.charge.create({
+        data: {
+          studentId: student.id,
+          levelId: data.levelId,
+          subjectId: data.subjectId,
+          billedMonth: lessonMonth,
+          type: 'PER_LESSON',
+          amount: perLessonFee,
+          source: 'ATTENDANCE',
+          attendanceId: att.id,
+          status: 'UNPAID',
+        },
+      });
+      billingResult = 'CHARGE_CREATED';
+      note = 'تم تسجيل الحضور، ورسم الحصة مستحق للدفع لاحقاً.';
     } else {
-      // ---------------------------------------------------------------------
-      // Case 2: Subsequent attendance in already locked month (BR-02.2)
-      // ---------------------------------------------------------------------
-      if (billingState.method === 'SUBSCRIPTION') {
-        billingResult = 'SUBSCRIPTION_COVERED';
-        note = 'الحصة مشمولة ضمن الاشتراك الشهري المسجل.';
-      } else {
-        // Method is PER_LESSON
-        if (resolvedAction === 'ATTEND_UNPAID') {
-          chargeRecord = await tx.charge.create({
-            data: {
-              studentId: student.id,
-              billedMonth: lessonMonth,
-              type: 'PER_LESSON',
-              amount: perLessonFee,
-              source: 'ATTENDANCE',
-              attendanceId: att.id,
-              status: 'UNPAID',
-            },
-          });
-          billingResult = 'CHARGE_CREATED';
-          note = 'تم تسجيل الحضور، ورسم الحصة مستحق للدفع لاحقاً.';
-        } else {
-          // Default: PAY_PER_LESSON
-          chargeRecord = await tx.charge.create({
-            data: {
-              studentId: student.id,
-              billedMonth: lessonMonth,
-              type: 'PER_LESSON',
-              amount: perLessonFee,
-              source: 'ATTENDANCE',
-              attendanceId: att.id,
-              status: 'PAID',
-            },
-          });
+      chargeRecord = await tx.charge.create({
+        data: {
+          studentId: student.id,
+          levelId: data.levelId,
+          subjectId: data.subjectId,
+          billedMonth: lessonMonth,
+          type: 'PER_LESSON',
+          amount: perLessonFee,
+          source: 'ATTENDANCE',
+          attendanceId: att.id,
+          status: 'PAID',
+        },
+      });
 
-          paymentGroupRecord = await tx.paymentGroup.create({
-            data: {
-              studentId: student.id,
-              receivedOn: data.lessonDate,
-              entryTimestamp,
-              recordedById: data.recordedById,
-              totalAmount: perLessonFee,
-            },
-          });
+      await createPaymentForCharge(chargeRecord, perLessonFee);
 
-          paymentRecord = await tx.payment.create({
-            data: {
-              paymentGroupId: paymentGroupRecord.id,
-              studentId: student.id,
-              chargeId: chargeRecord.id,
-              amount: perLessonFee,
-              receivedOn: data.lessonDate,
-              entryTimestamp,
-              recordedById: data.recordedById,
-            },
-          });
-
-          billingResult = 'CHARGE_CREATED_AND_PAID';
-          note = 'تم تسجيل الحضور وسداد رسوم الحصة فورياً بنجاح.';
-        }
-      }
+      billingResult = 'CHARGE_CREATED_AND_PAID';
+      note = 'تم تسجيل الحضور وسداد رسوم الحصة فورياً بنجاح.';
     }
 
     return {
@@ -503,12 +461,16 @@ export async function recordAttendance(data: RecordAttendanceInput) {
     };
   });
 
-  const level = await prisma.level.findUnique({
-    where: { id: data.levelId },
-    include: { subject: true },
-  });
+  const [level, subject] = await Promise.all([
+    prisma.level.findUnique({ where: { id: data.levelId } }),
+    prisma.subject.findUnique({ where: { id: data.subjectId } }),
+  ]);
 
-  const lessonNumber = await getMonthlyLessonNumber(data.levelId, data.lessonDate);
+  const lessonNumber = await getMonthlyLessonNumber(
+    data.levelId,
+    data.subjectId,
+    data.lessonDate
+  );
 
   return {
     attendance: result.attendance,
@@ -518,7 +480,9 @@ export async function recordAttendance(data: RecordAttendanceInput) {
     payment: result.payment,
     note: result.note,
     studentName: student.fullName,
-    combination: level ? `${level.subject.name} - ${level.name}` : data.levelId,
+    combination: level && subject ? `${level.name} - ${subject.name}` : data.levelId,
+    levelName: level?.name ?? null,
+    subjectName: subject?.name ?? null,
     lessonDate: data.lessonDate,
     lessonNumber,
   };
@@ -552,7 +516,6 @@ export async function voidAttendance(
   if (!attendance) throw new AppError(404, 'ATTENDANCE_NOT_FOUND', 'Attendance not found');
   if (attendance.isVoided) throw new AppError(400, 'ALREADY_VOIDED', 'Attendance is already voided');
 
-  // PERM-08: Assistant can only void own entries, same day (Africa/Cairo), charge not Paid
   if (requestingUserRole === 'ASSISTANT') {
     if (attendance.recordedById !== requestingUserId) {
       throw new AppError(403, 'FORBIDDEN', 'Assistants can only void their own attendance entries');
@@ -564,10 +527,8 @@ export async function voidAttendance(
     }
   }
 
-  // Check for Per-Lesson charges
   const perLessonCharges = attendance.charges.filter((c) => c.type === 'PER_LESSON');
 
-  // BR-07: If any charge is Paid, cannot void attendance without voiding payment group first
   for (const charge of perLessonCharges) {
     if (charge.status === 'PAID' || (charge.payments && charge.payments.length > 0)) {
       throw new AppError(
@@ -579,13 +540,11 @@ export async function voidAttendance(
   }
 
   await prisma.$transaction(async (tx) => {
-    // Void attendance
     await tx.attendance.update({
       where: { id: attendanceId },
       data: { isVoided: true, voidedAt: new Date() },
     });
 
-    // BR-06: Void Per-Lesson charges that are Unpaid or Waived
     for (const charge of perLessonCharges) {
       if (charge.status === 'UNPAID' || charge.status === 'WAIVED') {
         await tx.charge.update({
@@ -600,14 +559,15 @@ export async function voidAttendance(
 }
 
 // ---------------------------------------------------------------------------
-// getLessonAttendance — get attendees and absent list for a specific lesson
+// getLessonAttendance — attendees and absent list for a level+subject lesson
 // ---------------------------------------------------------------------------
 
-export async function getLessonAttendance(levelId: string, date: string) {
+export async function getLessonAttendance(levelId: string, subjectId: string, date: string) {
   const lesson = await prisma.lesson.findUnique({
-    where: { levelId_date: { levelId, date } },
+    where: { levelId_subjectId_date: { levelId, subjectId, date } },
     include: {
-      level: { include: { subject: true } },
+      level: true,
+      subject: true,
       attendances: {
         where: { isVoided: false },
         select: {
@@ -638,21 +598,24 @@ export async function getLessonAttendance(levelId: string, date: string) {
       attendances: [],
       informationalAbsentList: [],
       levelId,
+      subjectId,
       date,
     };
   }
 
-  const lessonNumber = await getMonthlyLessonNumber(levelId, date);
-
-  // D7: Informational list — students Active on that date in that combination,
-  // enrolled on or before it, with no non-voided attendance in that lesson
+  const lessonNumber = await getMonthlyLessonNumber(levelId, subjectId, date);
   const lessonMonth = getMonthFromDate(date);
-  const studentsWithCombo = await prisma.student.findMany({
+
+  const studentsWithEnrollment = await prisma.student.findMany({
     where: {
       deletedAt: null,
+      levelId,
       enrollmentDate: { lte: date },
-      combinationHistories: {
-        some: { levelId, month: { lte: lessonMonth } },
+      subjectEnrollments: {
+        some: {
+          subjectId,
+          ...activeEnrollmentWhere(lessonMonth),
+        },
       },
     },
     select: {
@@ -660,12 +623,6 @@ export async function getLessonAttendance(levelId: string, date: string) {
       studentNumber: true,
       fullName: true,
       enrollmentDate: true,
-      combinationHistories: {
-        where: { month: { lte: lessonMonth } },
-        orderBy: { month: 'desc' },
-        take: 1,
-        select: { levelId: true },
-      },
       statusHistories: {
         where: { effectiveDate: { lte: date } },
         orderBy: { effectiveDate: 'desc' },
@@ -677,9 +634,7 @@ export async function getLessonAttendance(levelId: string, date: string) {
 
   const attendedStudentIds = new Set(lesson.attendances.map((a) => a.studentId));
 
-  const absentStudents = studentsWithCombo.filter((s) => {
-    const latestCombo = s.combinationHistories[0];
-    if (!latestCombo || latestCombo.levelId !== levelId) return false;
+  const absentStudents = studentsWithEnrollment.filter((s) => {
     const latestStatus = s.statusHistories[0];
     if (!latestStatus || latestStatus.status !== 'ACTIVE') return false;
     if (compareDates(s.enrollmentDate, date) > 0) return false;
@@ -700,15 +655,17 @@ export async function getLessonAttendance(levelId: string, date: string) {
 }
 
 // ---------------------------------------------------------------------------
-// getStudentAttendanceReport — FR-RPT-03 in v2.0
-// Shows all lessons held for student's combination while enrolled and Active,
-// marked as Present or Absent, with dynamic sequential lesson numbering (1, 2, 3...)
-// and summary counts (totalAttended, totalAbsent, totalHeld)
+// getStudentAttendanceReport — per-subject attendance across the single level
 // ---------------------------------------------------------------------------
 
 export async function getStudentAttendanceReport(
   studentId: string,
-  options: { month?: string; page?: string | number; pageSize?: string | number } = {}
+  options: {
+    month?: string;
+    subjectId?: string;
+    page?: string | number;
+    pageSize?: string | number;
+  } = {}
 ) {
   const month = options.month || getCurrentMonth();
   if (!isMonthValid(month)) {
@@ -716,6 +673,7 @@ export async function getStudentAttendanceReport(
   }
   const { page, pageSize } = parsePagination(options);
   const today = getCairoToday();
+
   const student = await prisma.student.findUnique({
     where: { id: studentId },
     select: {
@@ -725,19 +683,14 @@ export async function getStudentAttendanceReport(
       deletedAt: true,
       enrollmentDate: true,
       status: true,
-      combinationHistories: {
-        where: { month: { lte: month } },
-        orderBy: { month: 'desc' },
-        take: 1,
-        select: {
-          levelId: true,
-          level: {
-            select: {
-              name: true,
-              subject: { select: { name: true } },
-            },
-          },
+      level: true,
+      subjectEnrollments: {
+        where: {
+          ...enrollmentCoverageWhere(month),
+          ...(options.subjectId ? { subjectId: options.subjectId } : {}),
         },
+        include: { subject: true },
+        orderBy: { subjectStudentNumber: 'asc' },
       },
       statusHistories: {
         where: { effectiveDate: { lte: today } },
@@ -751,9 +704,8 @@ export async function getStudentAttendanceReport(
     throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
   }
 
-  const combination = student.combinationHistories[0];
-  const levelName = combination?.level.name ?? '';
-  const subjectName = combination?.level.subject.name ?? '';
+  const subjects = student.subjectEnrollments.map((enrollment) => enrollment.subject);
+  const subjectIds = subjects.map((subject) => subject.id);
   const studentSummary = {
     id: student.id,
     studentNumber: student.studentNumber,
@@ -761,10 +713,13 @@ export async function getStudentAttendanceReport(
     deletedAt: student.deletedAt,
     enrollmentDate: student.enrollmentDate,
     status: student.status,
-    levelName,
-    subjectName,
-    combination: combination ? `${subjectName} - ${levelName}` : '',
+    levelName: student.level?.name ?? '',
+    subjectName: subjects.map((subject) => subject.name).join(' / '),
+    combination: student.level
+      ? `${student.level.name}${subjects.length ? ` - ${subjects.map((s) => s.name).join(' / ')}` : ''}`
+      : '',
   };
+
   const emptyResponse = () => ({
     ...buildPaginatedResponse([], 0, { page, pageSize }),
     student: studentSummary,
@@ -773,7 +728,7 @@ export async function getStudentAttendanceReport(
     lessons: [],
   });
 
-  if (!combination) return emptyResponse();
+  if (!student.level || subjectIds.length === 0) return emptyResponse();
 
   const monthStart = `${month}-01`;
   const monthEnd = new Date(Date.UTC(
@@ -782,28 +737,20 @@ export async function getStudentAttendanceReport(
     0
   )).toISOString().slice(0, 10);
   const endDate = monthEnd < today ? monthEnd : today;
-  const startDate = student.enrollmentDate > monthStart
-    ? student.enrollmentDate
-    : monthStart;
+  const startDate = student.enrollmentDate > monthStart ? student.enrollmentDate : monthStart;
   if (startDate > endDate || month > getCurrentMonth()) return emptyResponse();
 
   const monthLessons = await prisma.lesson.findMany({
     where: {
-      levelId: combination.levelId,
+      levelId: student.level.id,
+      subjectId: { in: subjectIds },
       date: { gte: monthStart, lte: endDate },
     },
-    select: {
-      id: true,
-      date: true,
-      levelId: true,
-      level: {
-        select: {
-          name: true,
-          subject: { select: { name: true } },
-        },
-      },
+    include: {
+      level: true,
+      subject: true,
     },
-    orderBy: { date: 'asc' },
+    orderBy: [{ date: 'asc' }, { subject: { name: 'asc' } }],
   });
 
   const isActiveOnDate = (date: string): boolean => {
@@ -826,12 +773,8 @@ export async function getStudentAttendanceReport(
     prisma.lesson.count({ where: { id: { in: eligibleLessonIds } } }),
     prisma.lesson.findMany({
       where: { id: { in: eligibleLessonIds } },
-      select: {
-        id: true,
-        date: true,
-        levelId: true,
-      },
-      orderBy: { date: 'asc' },
+      include: { level: true, subject: true },
+      orderBy: [{ date: 'asc' }, { subject: { name: 'asc' } }],
       skip: (page - 1) * pageSize,
       take: pageSize,
     }),
@@ -849,23 +792,33 @@ export async function getStudentAttendanceReport(
       },
     }),
   ]);
-  const attendanceByLesson = new Map(attendances.map((attendance) => [attendance.lessonId, attendance]));
-  const lessonNumbers = new Map(monthLessons.map((lesson, index) => [lesson.id, index + 1]));
-  const monthLessonById = new Map(monthLessons.map((lesson) => [lesson.id, lesson]));
+  const attendanceByLesson = new Map(
+    attendances.map((attendance) => [attendance.lessonId, attendance])
+  );
+
+  // Sequential lesson numbers are independent per subject.
+  const lessonNumbers = new Map<string, number>();
+  const counters = new Map<string, number>();
+  for (const lesson of monthLessons) {
+    const next = (counters.get(lesson.subjectId) ?? 0) + 1;
+    counters.set(lesson.subjectId, next);
+    lessonNumbers.set(lesson.id, next);
+  }
+
   const records = pageLessons.map((lesson) => {
     const attendedEntry = attendanceByLesson.get(lesson.id);
-    const lessonDetails = monthLessonById.get(lesson.id)!;
-    const lessonNumber = lessonNumbers.get(lesson.id)!;
+    const lessonNumber = lessonNumbers.get(lesson.id) ?? 0;
     return {
       lessonId: lesson.id,
       date: lesson.date,
       month,
       monthlyLessonNumber: lessonNumber,
       lessonNumber,
-      combination: `${lessonDetails.level.subject.name} - ${lessonDetails.level.name}`,
+      combination: `${lesson.level.name} - ${lesson.subject.name}`,
       levelId: lesson.levelId,
-      levelName: lessonDetails.level.name,
-      subjectName: lessonDetails.level.subject.name,
+      levelName: lesson.level.name,
+      subjectId: lesson.subjectId,
+      subjectName: lesson.subject.name,
       status: attendedEntry ? ('PRESENT' as const) : ('ABSENT' as const),
       statusLabel: attendedEntry ? 'حاضر' : 'غائب',
       attendanceId: attendedEntry?.id ?? null,

@@ -9,6 +9,13 @@ import {
 import { parsePagination, buildPaginatedResponse } from '../utils/pagination';
 import { PaginationParams, PaginatedResponse } from '../types';
 import { Prisma, StudentStatus, ChargeStatus } from '@prisma/client';
+import {
+  addSubjectEnrollment,
+  assertSubjectOffered,
+  enrollmentCoverageWhere,
+  getStudentLevelForMonth,
+  removeSubjectEnrollment,
+} from './enrollmentService';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -18,6 +25,8 @@ interface RegisterStudentData {
   fullName: string;
   enrollmentDate: string; // YYYY-MM-DD
   levelId: string;
+  subjectIds?: string[];
+  subjectId?: string; // legacy single-subject payload
   studentPhone?: string;
   guardianName?: string;
   guardianPhone?: string;
@@ -66,21 +75,41 @@ async function checkDuplicatesByName(fullName: string): Promise<string[]> {
   return duplicates;
 }
 
-// ---------------------------------------------------------------------------
-// registerStudent
-// ---------------------------------------------------------------------------
+function resolveSubjectIds(data: RegisterStudentData): string[] {
+  const ids = data.subjectIds?.length
+    ? data.subjectIds
+    : data.subjectId
+      ? [data.subjectId]
+      : [];
+  return [...new Set(ids)];
+}
 
-export async function registerStudent(data: RegisterStudentData, _userId: string) {
-  // Validate level exists and is active
-  const level = await prisma.level.findUnique({
-    where: { id: data.levelId },
-    include: { subject: true },
-  });
+async function assertLevelExists(levelId: string) {
+  const level = await prisma.level.findUnique({ where: { id: levelId } });
   if (!level) {
     throw new AppError(404, 'LEVEL_NOT_FOUND', 'Level not found');
   }
   if (!level.isActive) {
     throw new AppError(400, 'LEVEL_INACTIVE', 'Level is not active');
+  }
+  return level;
+}
+
+// ---------------------------------------------------------------------------
+// registerStudent
+// ---------------------------------------------------------------------------
+
+export async function registerStudent(data: RegisterStudentData, _userId: string) {
+  const level = await assertLevelExists(data.levelId);
+
+  const subjectIds = resolveSubjectIds(data);
+  if (subjectIds.length === 0) {
+    throw new AppError(400, 'SUBJECT_REQUIRED', 'يجب اختيار مادة دراسية واحدة على الأقل');
+  }
+
+  // Validate every subject is offered by this single level.
+  for (const subjectId of subjectIds) {
+    await assertSubjectOffered(level.id, subjectId);
   }
 
   // FR-STU-05: Duplicate warning (non-blocking)
@@ -93,7 +122,7 @@ export async function registerStudent(data: RegisterStudentData, _userId: string
 
   const normalized = normalizeArabic(data.fullName);
 
-  // Transaction: create student + combination + status (v2.0: billing chosen at attendance or payment)
+  // Transaction: student + single level + subject enrollments + status history.
   const student = await prisma.$transaction(async (tx) => {
     const created = await tx.student.create({
       data: {
@@ -106,19 +135,27 @@ export async function registerStudent(data: RegisterStudentData, _userId: string
         school: data.school ?? null,
         notes: data.notes ?? null,
         status: StudentStatus.ACTIVE,
+        levelId: level.id,
       },
     });
 
-    // Combination history for enrollment month
-    await tx.studentCombinationHistory.create({
+    await tx.studentLevelHistory.create({
       data: {
         studentId: created.id,
-        levelId: data.levelId,
+        levelId: level.id,
         month: enrollmentMonth,
       },
     });
 
-    // Status history
+    for (const subjectId of subjectIds) {
+      await addSubjectEnrollment(tx, {
+        studentId: created.id,
+        levelId: level.id,
+        subjectId,
+        month: enrollmentMonth,
+      });
+    }
+
     await tx.studentStatusHistory.create({
       data: {
         studentId: created.id,
@@ -130,6 +167,12 @@ export async function registerStudent(data: RegisterStudentData, _userId: string
     return created;
   });
 
+  const enrollments = await prisma.studentSubjectEnrollment.findMany({
+    where: { studentId: student.id },
+    include: { subject: true, level: true },
+    orderBy: { subjectStudentNumber: 'asc' },
+  });
+
   const warnings: string[] = [];
   if (duplicates.length > 0) {
     warnings.push(`Possible duplicate(s): ${duplicates.join(', ')}`);
@@ -138,12 +181,48 @@ export async function registerStudent(data: RegisterStudentData, _userId: string
     warnings.push('No phone number provided for student or guardian');
   }
 
-  return { student, warnings };
+  return { student, enrollments, warnings };
 }
 
 // ---------------------------------------------------------------------------
 // searchStudents
 // ---------------------------------------------------------------------------
+
+async function resolveStudentIdsByLevel(levelId: string, month: string): Promise<string[]> {
+  const rows = await prisma.$queryRaw<{ studentId: string }[]>`
+    SELECT "studentId"
+    FROM (
+      SELECT DISTINCT ON ("studentId") "studentId", "levelId"
+      FROM "student_level_history"
+      WHERE "month" <= ${month}
+      ORDER BY "studentId", "month" DESC
+    ) sub
+    WHERE "levelId" = ${levelId}
+  `;
+  const withHistory = new Set(rows.map((row) => row.studentId));
+
+  const fallback = await prisma.student.findMany({
+    where: {
+      levelId,
+      deletedAt: null,
+      id: { notIn: [...withHistory] },
+    },
+    select: { id: true },
+  });
+
+  return [...withHistory, ...fallback.map((student) => student.id)];
+}
+
+async function resolveStudentIdsBySubject(subjectId: string, month: string): Promise<string[]> {
+  const rows = await prisma.$queryRaw<{ studentId: string }[]>`
+    SELECT DISTINCT "studentId"
+    FROM "student_subject_enrollments"
+    WHERE "subjectId" = ${subjectId}
+      AND "month" <= ${month}
+      AND ("endedMonth" IS NULL OR "endedMonth" >= ${month})
+  `;
+  return rows.map((row) => row.studentId);
+}
 
 export async function searchStudents(query: SearchStudentsQuery) {
   const { page, pageSize } = parsePagination(query);
@@ -151,47 +230,26 @@ export async function searchStudents(query: SearchStudentsQuery) {
 
   const targetMonth = month ?? getCurrentMonth();
 
-  // Build base where clause
   const where: Prisma.StudentWhereInput = { deletedAt: null };
 
-  // Status filter
   if (forAttendance) {
     where.status = StudentStatus.ACTIVE;
   } else if (status) {
     where.status = status;
   }
 
-  // Level or Subject filter (v2.0: resolve latest combination on or before targetMonth)
-  if (levelId) {
-    const rows = await prisma.$queryRaw<{ studentId: string }[]>`
-      SELECT "studentId"
-      FROM (
-        SELECT DISTINCT ON ("studentId") "studentId", "levelId"
-        FROM "student_combination_history"
-        WHERE "month" <= ${targetMonth}
-        ORDER BY "studentId", "month" DESC
-      ) sub
-      WHERE "levelId" = ${levelId}
-    `;
-    const ids = rows.map((r) => r.studentId);
-    where.id = { in: ids };
-  } else if (subjectId) {
-    const rows = await prisma.$queryRaw<{ studentId: string }[]>`
-      SELECT "studentId"
-      FROM (
-        SELECT DISTINCT ON (sch."studentId") sch."studentId", l."subjectId"
-        FROM "student_combination_history" sch
-        JOIN "levels" l ON l."id" = sch."levelId"
-        WHERE sch."month" <= ${targetMonth}
-        ORDER BY sch."studentId", sch."month" DESC
-      ) sub
-      WHERE "subjectId" = ${subjectId}
-    `;
-    const ids = rows.map((r) => r.studentId);
-    where.id = { in: ids };
+  if (levelId || subjectId) {
+    let ids: string[] | null = null;
+    if (levelId) {
+      ids = await resolveStudentIdsByLevel(levelId, targetMonth);
+    }
+    if (subjectId) {
+      const subjectIds = await resolveStudentIdsBySubject(subjectId, targetMonth);
+      ids = ids ? ids.filter((id) => subjectIds.includes(id)) : subjectIds;
+    }
+    where.id = { in: ids ?? [] };
   }
 
-  // Debt filter
   if (hasDebt === true) {
     where.charges = {
       some: {
@@ -206,16 +264,13 @@ export async function searchStudents(query: SearchStudentsQuery) {
     };
   }
 
-  // Search term with normalizedName indexing
   if (q) {
     const trimmed = q.trim();
 
-    // Try parsing as a student number
     const asNumber = parseInt(trimmed, 10);
     if (!isNaN(asNumber) && String(asNumber) === trimmed) {
       where.studentNumber = asNumber;
     } else {
-      // Try phone search
       const isPhone = /^\d{6,}$/.test(trimmed.replace(/[\s\-+]/g, ''));
       if (isPhone) {
         const phoneDigits = trimmed.replace(/[\s\-+]/g, '');
@@ -224,7 +279,6 @@ export async function searchStudents(query: SearchStudentsQuery) {
           { guardianPhone: { contains: phoneDigits } },
         ];
       } else {
-        // Name search with indexed normalizedName (FR-STU-04)
         const normalized = normalizeArabic(trimmed);
         where.OR = [
           { normalizedName: { contains: normalized, mode: 'insensitive' } },
@@ -239,19 +293,15 @@ export async function searchStudents(query: SearchStudentsQuery) {
     prisma.student.findMany({
       where,
       include: {
-        combinationHistories: {
-          where: { month: { lte: targetMonth } },
-          orderBy: { month: 'desc' },
-          include: {
-            level: {
-              include: { subject: true },
-            },
-          },
-          take: 1,
+        level: true,
+        subjectEnrollments: {
+          where: enrollmentCoverageWhere(targetMonth),
+          include: { subject: true, level: true },
+          orderBy: { subjectStudentNumber: 'asc' },
         },
         billingStates: {
-          where: { month: targetMonth },
-          take: 1,
+          where: { month: targetMonth, ...(subjectId ? { subjectId } : {}) },
+          include: { subject: true },
         },
       },
       orderBy: { studentNumber: 'asc' },
@@ -260,7 +310,6 @@ export async function searchStudents(query: SearchStudentsQuery) {
     }),
   ]);
 
-  // Aggregate outstanding balances in one query
   const studentIds = students.map((s) => s.id);
   const [unpaidCharges, waivedSubscriptionCharges] =
     studentIds.length > 0
@@ -281,6 +330,7 @@ export async function searchStudents(query: SearchStudentsQuery) {
               billedMonth: targetMonth,
               type: 'SUBSCRIPTION',
               status: ChargeStatus.WAIVED,
+              ...(subjectId ? { subjectId } : {}),
             },
             select: { studentId: true },
           }),
@@ -296,19 +346,34 @@ export async function searchStudents(query: SearchStudentsQuery) {
   );
 
   const data = students.map((s) => {
-    const combo = s.combinationHistories[0];
+    const subjects = s.subjectEnrollments.map((enrollment) => ({
+      subjectId: enrollment.subjectId,
+      subjectName: enrollment.subject.name,
+      subjectStudentNumber: enrollment.subjectStudentNumber,
+      levelId: enrollment.levelId,
+      levelName: enrollment.level.name,
+    }));
+    const levelName = s.level?.name ?? s.subjectEnrollments[0]?.level.name ?? null;
+    const subjectNames = subjects.map((subject) => subject.subjectName);
+
     return {
       id: s.id,
       studentNumber: s.studentNumber,
       fullName: s.fullName,
-      combination: combo
-        ? `${combo.level.subject.name} - ${combo.level.name}`
+      combination: levelName
+        ? `${levelName}${subjectNames.length ? ` - ${subjectNames.join(' / ')}` : ''}`
         : null,
-      levelId: combo?.levelId ?? null,
-      currentLevel: combo?.level ?? null,
-      levelName: combo?.level?.name ?? null,
-      subjectName: combo?.level?.subject?.name ?? null,
-      subjectId: combo?.level?.subjectId ?? null,
+      levelId: s.levelId ?? null,
+      currentLevel: s.level,
+      levelName,
+      subjectName: subjectNames[0] ?? null,
+      subjectId: subjects[0]?.subjectId ?? null,
+      subjects,
+      subjectStudentNumbers: subjects.map((subject) => ({
+        subjectId: subject.subjectId,
+        subjectName: subject.subjectName,
+        subjectStudentNumber: subject.subjectStudentNumber,
+      })),
       status: s.status,
       studentPhone: s.studentPhone,
       guardianName: s.guardianName,
@@ -316,6 +381,7 @@ export async function searchStudents(query: SearchStudentsQuery) {
       school: s.school,
       enrollmentDate: s.enrollmentDate,
       monthlyBillingState: s.billingStates[0] ?? null,
+      monthlyBillingStates: s.billingStates,
       hasWaivedSubscriptionCharge: waivedSubscriptionStudentIds.has(s.id),
       outstandingBalance: balanceMap.get(s.id) ?? 0,
     };
@@ -332,13 +398,17 @@ export async function getStudentProfile(id: string) {
   const student = await prisma.student.findUnique({
     where: { id },
     include: {
-      combinationHistories: {
-        include: {
-          level: {
-            include: { subject: true },
-          },
-        },
+      level: true,
+      levelHistories: {
+        include: { level: true },
         orderBy: { month: 'desc' },
+      },
+      subjectEnrollments: {
+        include: {
+          subject: true,
+          level: true,
+        },
+        orderBy: [{ month: 'desc' }, { subjectStudentNumber: 'asc' }],
       },
       statusHistories: {
         orderBy: { effectiveDate: 'desc' },
@@ -347,19 +417,20 @@ export async function getStudentProfile(id: string) {
         include: {
           lesson: {
             include: {
-              level: {
-                include: { subject: true },
-              },
+              level: true,
+              subject: true,
             },
           },
         },
         orderBy: { entryTimestamp: 'desc' },
       },
       charges: {
+        include: { level: true, subject: true },
         orderBy: { createdAt: 'desc' },
       },
       paymentGroups: {
         include: {
+          subject: true,
           payments: {
             include: { charge: true },
           },
@@ -370,6 +441,7 @@ export async function getStudentProfile(id: string) {
         orderBy: { entryTimestamp: 'desc' },
       },
       billingStates: {
+        include: { subject: true },
         orderBy: { month: 'desc' },
       },
     },
@@ -379,11 +451,6 @@ export async function getStudentProfile(id: string) {
     throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
   }
 
-  // BR-21.5:
-  // - Total charged = sum of non-voided charges (PAID + UNPAID + WAIVED)
-  // - Total paid = sum of non-voided payments
-  // - Total waived = sum of WAIVED charges
-  // - Outstanding balance = sum of UNPAID charges (Waived charges excluded per BR-21.5)
   const nonVoidedCharges = student.charges.filter((c) => c.status !== 'VOIDED');
   const totalCharged = nonVoidedCharges.reduce((sum, c) => sum.add(c.amount), new Prisma.Decimal(0));
 
@@ -397,10 +464,21 @@ export async function getStudentProfile(id: string) {
     .filter((pg) => !pg.isVoided)
     .reduce((sum, pg) => sum.add(pg.totalAmount), new Prisma.Decimal(0));
 
-  const latestCombo = student.combinationHistories[0];
-  const currentLevel = latestCombo?.level ?? null;
+  const currentLevel = student.level;
+  const currentEnrollments = student.subjectEnrollments.filter(
+    (enrollment) => enrollment.isActive && !enrollment.endedMonth
+  );
+  const currentSubjects = currentEnrollments.map((enrollment) => ({
+    id: enrollment.subject.id,
+    name: enrollment.subject.name,
+    subjectId: enrollment.subjectId,
+    subjectStudentNumber: enrollment.subjectStudentNumber,
+    enrollmentId: enrollment.id,
+    levelId: enrollment.levelId,
+    levelName: enrollment.level.name,
+  }));
   const currentCombination = currentLevel
-    ? `${currentLevel.subject.name} - ${currentLevel.name}`
+    ? `${currentLevel.name}${currentSubjects.length ? ` - ${currentSubjects.map((s) => s.name).join(' / ')}` : ''}`
     : null;
 
   const formattedPaymentGroups = student.paymentGroups.map((pg) => ({
@@ -410,6 +488,8 @@ export async function getStudentProfile(id: string) {
   const formattedCharges = student.charges.map((charge) => ({
     ...charge,
     month: charge.billedMonth,
+    subjectName: charge.subject?.name ?? null,
+    levelName: charge.level?.name ?? null,
   }));
 
   return {
@@ -418,6 +498,9 @@ export async function getStudentProfile(id: string) {
     paymentGroups: formattedPaymentGroups,
     currentLevel,
     currentCombination,
+    currentSubjects,
+    enrollments: student.subjectEnrollments,
+    levelHistories: student.levelHistories,
     totalCharged: totalCharged.toString(),
     totalPaid: totalPaid.toString(),
     totalWaived: totalWaived.toString(),
@@ -441,13 +524,10 @@ export async function updateStudent(id: string, data: UpdateStudentData, _userId
     throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
   }
 
-  // If enrollment date is being changed, validate (D4)
   if (data.enrollmentDate && data.enrollmentDate !== student.enrollmentDate) {
-    // Check for non-voided attendance
     const hasAttendance = await prisma.attendance.count({
       where: { studentId: id, isVoided: false },
     });
-    // Check for non-voided charges
     const hasCharges = await prisma.charge.count({
       where: {
         studentId: id,
@@ -467,39 +547,49 @@ export async function updateStudent(id: string, data: UpdateStudentData, _userId
     const newMonth = getMonthFromDate(data.enrollmentDate);
 
     if (oldMonth !== newMonth) {
-      // Move auto Per-Lesson confirmation to new month
       await prisma.$transaction(async (tx) => {
-        // Delete old billing state for enrollment month
         await tx.monthlyBillingState.deleteMany({
           where: { studentId: id, month: oldMonth },
         });
 
-        // Create new one for new enrollment month
-        await tx.monthlyBillingState.upsert({
-          where: {
-            studentId_month: { studentId: id, month: newMonth },
-          },
-          update: {
-            method: 'PER_LESSON',
-            isConfirmed: true,
-            confirmedAt: new Date(),
-          },
-          create: {
-            studentId: id,
-            month: newMonth,
-            method: 'PER_LESSON',
-            isConfirmed: true,
-            confirmedAt: new Date(),
-          },
-        });
+        const currentLevelId = await getStudentLevelForMonth(id, oldMonth, tx);
+        if (currentLevelId) {
+          const enrollments = await tx.studentSubjectEnrollment.findMany({
+            where: { studentId: id },
+            select: { subjectId: true },
+          });
+          for (const subjectId of [...new Set(enrollments.map((e) => e.subjectId))]) {
+            await tx.monthlyBillingState.upsert({
+              where: {
+                studentId_subjectId_month: { studentId: id, subjectId, month: newMonth },
+              },
+              update: {
+                method: 'PER_LESSON',
+                isConfirmed: true,
+                confirmedAt: new Date(),
+              },
+              create: {
+                studentId: id,
+                subjectId,
+                month: newMonth,
+                method: 'PER_LESSON',
+                isConfirmed: true,
+                confirmedAt: new Date(),
+              },
+            });
+          }
+        }
 
-        // Move combination history
-        await tx.studentCombinationHistory.updateMany({
+        await tx.studentLevelHistory.updateMany({
           where: { studentId: id, month: oldMonth },
           data: { month: newMonth },
         });
 
-        // Update status history effective date
+        await tx.studentSubjectEnrollment.updateMany({
+          where: { studentId: id, month: oldMonth },
+          data: { month: newMonth },
+        });
+
         await tx.studentStatusHistory.updateMany({
           where: {
             studentId: id,
@@ -556,11 +646,10 @@ export async function changeStudentStatus(
     throw new AppError(400, 'STATUS_UNCHANGED', `Student is already ${newStatus}`);
   }
 
-  const today = getCairoToday(); // YYYY-MM-DD
-  const currentMonth = getCurrentMonth(); // YYYY-MM
+  const today = getCairoToday();
+  const currentMonth = getCurrentMonth();
 
   await prisma.$transaction(async (tx) => {
-    // BR-11, BR-20: Create status history entry
     await tx.studentStatusHistory.create({
       data: {
         studentId: id,
@@ -569,13 +658,9 @@ export async function changeStudentStatus(
       },
     });
 
-    // BR-12: If reactivating (INACTIVE → ACTIVE)
     if (student.status === StudentStatus.INACTIVE && newStatus === StudentStatus.ACTIVE) {
-      // Check if student was inactive at the start of the current month
-      // by looking at the status at start of month (before any changes this month)
       const monthStart = `${currentMonth}-01`;
 
-      // Find the latest status history entry before the start of this month
       const statusAtMonthStart = await tx.studentStatusHistory.findFirst({
         where: {
           studentId: id,
@@ -588,28 +673,34 @@ export async function changeStudentStatus(
         !statusAtMonthStart || statusAtMonthStart.status === StudentStatus.INACTIVE;
 
       if (wasInactiveAtMonthStart) {
-        // Auto-confirm Per-Lesson for current month
-        const existing = await tx.monthlyBillingState.findUnique({
-          where: { studentId_month: { studentId: id, month: currentMonth } },
+        const enrollments = await tx.studentSubjectEnrollment.findMany({
+          where: { studentId: id, isActive: true, endedMonth: null },
+          select: { subjectId: true },
         });
 
-        if (!existing) {
-          await tx.monthlyBillingState.create({
-            data: {
-              studentId: id,
-              month: currentMonth,
-              method: 'PER_LESSON',
-              isConfirmed: true,
-              confirmedAt: new Date(),
+        for (const subjectId of [...new Set(enrollments.map((e) => e.subjectId))]) {
+          const existing = await tx.monthlyBillingState.findUnique({
+            where: {
+              studentId_subjectId_month: { studentId: id, subjectId, month: currentMonth },
             },
           });
+
+          if (!existing) {
+            await tx.monthlyBillingState.create({
+              data: {
+                studentId: id,
+                subjectId,
+                month: currentMonth,
+                method: 'PER_LESSON',
+                isConfirmed: true,
+                confirmedAt: new Date(),
+              },
+            });
+          }
         }
       }
-      // If was active at start of month (deactivated and reactivated same month),
-      // leave billing unchanged — no action needed.
     }
 
-    // Update student status
     await tx.student.update({
       where: { id },
       data: { status: newStatus },
@@ -617,6 +708,101 @@ export async function changeStudentStatus(
   });
 
   return prisma.student.findUnique({ where: { id } });
+}
+
+// ---------------------------------------------------------------------------
+// Mid-month subject enrollment changes
+// ---------------------------------------------------------------------------
+
+export async function addStudentSubject(
+  studentId: string,
+  subjectId: string,
+  month?: string
+) {
+  const student = await prisma.student.findUnique({ where: { id: studentId } });
+  if (!student || student.deletedAt) {
+    throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
+  }
+  if (!student.levelId) {
+    throw new AppError(400, 'NO_COMBINATION', 'لا يوجد مستوى دراسي مسجل للطالب');
+  }
+
+  const targetMonth = month ?? getCurrentMonth();
+  const enrollment = await addSubjectEnrollment(prisma, {
+    studentId,
+    levelId: student.levelId,
+    subjectId,
+    month: targetMonth,
+  });
+
+  return enrollment;
+}
+
+export async function removeStudentSubject(
+  studentId: string,
+  subjectId: string,
+  month?: string
+) {
+  const student = await prisma.student.findUnique({ where: { id: studentId } });
+  if (!student || student.deletedAt) {
+    throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
+  }
+
+  const targetMonth = month ?? getCurrentMonth();
+
+  return prisma.$transaction(async (tx) => {
+    const enrollment = await removeSubjectEnrollment(tx, {
+      studentId,
+      subjectId,
+      month: targetMonth,
+    });
+
+    const activeCharges = await tx.charge.findMany({
+      where: {
+        studentId,
+        subjectId,
+        billedMonth: targetMonth,
+        status: { not: 'VOIDED' },
+      },
+      include: {
+        payments: { where: { isVoided: false } },
+      },
+    });
+
+    if (
+      activeCharges.some(
+        (charge) => charge.status === 'PAID' || charge.payments.length > 0
+      )
+    ) {
+      throw new AppError(
+        400,
+        'CHARGE_PAID',
+        'لا يمكن إلغاء تسجيل المادة لوجود رسوم مسددة لهذا الشهر. يرجى إلغاء الدفعة أولاً.'
+      );
+    }
+
+    const voidableIds = activeCharges
+      .filter((charge) => charge.status === 'UNPAID' || charge.status === 'WAIVED')
+      .map((charge) => charge.id);
+
+    if (voidableIds.length > 0) {
+      await tx.charge.updateMany({
+        where: { id: { in: voidableIds } },
+        data: { status: 'VOIDED', voidedAt: new Date() },
+      });
+    }
+
+    const billingState = await tx.monthlyBillingState.findUnique({
+      where: {
+        studentId_subjectId_month: { studentId, subjectId, month: targetMonth },
+      },
+    });
+    if (billingState && !billingState.isConfirmed) {
+      await tx.monthlyBillingState.delete({ where: { id: billingState.id } });
+    }
+
+    return enrollment;
+  });
 }
 
 // ---------------------------------------------------------------------------

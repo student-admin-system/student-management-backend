@@ -23,19 +23,29 @@ describe('Exam grading and absent-by-default behavior', () => {
     subjectId = subject.id;
 
     const level = await prisma.level.create({
-      data: { subjectId, name: `Exam Test Level ${suffix}` },
+      data: { name: `Exam Test Level ${suffix}` },
     });
     levelId = level.id;
+    await prisma.levelSubject.create({ data: { levelId, subjectId } });
 
     const student = await prisma.student.create({
       data: {
         fullName: `Exam Test Student ${suffix}`,
         enrollmentDate: '2020-01-01',
+        levelId,
+        levelHistories: {
+          create: { levelId, month: '2020-01' },
+        },
+        subjectEnrollments: {
+          create: {
+            levelId,
+            subjectId,
+            month: '2020-01',
+            subjectStudentNumber: 1,
+          },
+        },
         statusHistories: {
           create: { status: 'ACTIVE', effectiveDate: '2020-01-01' },
-        },
-        combinationHistories: {
-          create: { levelId, month: '2020-01' },
         },
       },
     });
@@ -54,7 +64,10 @@ describe('Exam grading and absent-by-default behavior', () => {
   afterAll(async () => {
     if (examId) await prisma.exam.deleteMany({ where: { id: examId } });
     if (studentId) await prisma.student.deleteMany({ where: { id: studentId } });
-    if (levelId) await prisma.level.deleteMany({ where: { id: levelId } });
+    if (levelId) {
+      await prisma.levelSubject.deleteMany({ where: { levelId } });
+      await prisma.level.deleteMany({ where: { id: levelId } });
+    }
     if (subjectId) await prisma.subject.deleteMany({ where: { id: subjectId } });
     await prisma.$disconnect();
   });
@@ -98,7 +111,10 @@ describe('Exam grading and absent-by-default behavior', () => {
       data: { name: `Exam Filter Subject ${suffix}` },
     });
     const otherLevel = await prisma.level.create({
-      data: { subjectId: otherSubject.id, name: `Exam Filter Level ${suffix}` },
+      data: { name: `Exam Filter Level ${suffix}` },
+    });
+    await prisma.levelSubject.create({
+      data: { levelId: otherLevel.id, subjectId: otherSubject.id },
     });
     const extraExamIds: string[] = [];
 
@@ -126,6 +142,7 @@ describe('Exam grading and absent-by-default behavior', () => {
       expect(exams.map((exam) => exam.id)).toEqual([examId]);
     } finally {
       await prisma.exam.deleteMany({ where: { id: { in: extraExamIds } } });
+      await prisma.levelSubject.deleteMany({ where: { levelId: otherLevel.id } });
       await prisma.level.delete({ where: { id: otherLevel.id } });
       await prisma.subject.delete({ where: { id: otherSubject.id } });
     }

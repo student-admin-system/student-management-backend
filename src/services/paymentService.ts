@@ -12,6 +12,11 @@ import {
 } from '../utils/date';
 import { getEffectiveFee } from './feeService';
 import { ChargeStatus, Prisma } from '@prisma/client';
+import {
+  assertStudentEnrolledInSubject,
+  assertSubjectOffered,
+  getStudentLevelForMonth,
+} from './enrollmentService';
 
 export interface CreatePaymentGroupInput {
   studentId: string;
@@ -22,6 +27,7 @@ export interface CreatePaymentGroupInput {
 
 export interface CreateSubscriptionPaymentInput {
   studentId: string;
+  subjectId: string;
   month: string; // YYYY-MM
   receivedOn?: string; // YYYY-MM-DD
   recordedById: string;
@@ -29,6 +35,7 @@ export interface CreateSubscriptionPaymentInput {
 
 /**
  * Record a payment group settling one or more Unpaid charges (BR-03, BR-24, FR-PAY-01).
+ * A receipt never mixes subjects: all selected charges must belong to one subject.
  */
 export async function createPaymentGroup(input: CreatePaymentGroupInput) {
   const { studentId, chargeIds, recordedById } = input;
@@ -109,6 +116,17 @@ export async function createPaymentGroup(input: CreatePaymentGroupInput) {
     }
   }
 
+  // A receipt is always scoped to a single subject.
+  const subjectIds = [...new Set(charges.map((charge) => charge.subjectId))];
+  if (subjectIds.length !== 1 || !subjectIds[0]) {
+    throw new AppError(
+      400,
+      'PAYMENT_SUBJECT_MISMATCH',
+      'لا يمكن تحصيل مواد مختلفة في نفس الإيصال. يرجى تسجيل دفعة منفصلة لكل مادة.'
+    );
+  }
+  const subjectId = subjectIds[0];
+
   const totalAmount = charges.reduce(
     (sum, c) => sum.add(c.amount),
     new Prisma.Decimal(0)
@@ -121,6 +139,7 @@ export async function createPaymentGroup(input: CreatePaymentGroupInput) {
     const group = await tx.paymentGroup.create({
       data: {
         studentId,
+        subjectId,
         receivedOn,
         entryTimestamp,
         recordedById,
@@ -161,10 +180,11 @@ export async function createPaymentGroup(input: CreatePaymentGroupInput) {
 
 /**
  * Record a standalone Monthly Subscription payment (BR-02.3 in v2.0).
- * Locks billing state for that month to SUBSCRIPTION and creates a PAID Subscription charge.
+ * Locks the billing state for that subject/month to SUBSCRIPTION and creates a
+ * PAID Subscription charge for that subject only.
  */
 export async function createSubscriptionPayment(input: CreateSubscriptionPaymentInput) {
-  const { studentId, month, recordedById } = input;
+  const { studentId, subjectId, month, recordedById } = input;
   const receivedOn = input.receivedOn ?? getCairoToday();
 
   if (!isMonthValid(month)) {
@@ -188,13 +208,6 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
 
   const student = await prisma.student.findUnique({
     where: { id: studentId },
-    include: {
-      combinationHistories: {
-        where: { month: { lte: month } },
-        orderBy: { month: 'desc' },
-        take: 1,
-      },
-    },
   });
   if (!student) {
     throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
@@ -203,18 +216,21 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
     throw new AppError(404, 'STUDENT_DELETED', 'لا يمكن تسجيل اشتراك لطالب محذوف');
   }
 
-  const levelId = student.combinationHistories[0]?.levelId;
+  const levelId = await getStudentLevelForMonth(studentId, month);
   if (!levelId) {
-    throw new AppError(400, 'NO_COMBINATION', 'Student has no combination assigned for this month');
+    throw new AppError(400, 'NO_COMBINATION', 'Student has no level assigned for this month');
   }
 
-  const fee = await getEffectiveFee(levelId, month);
+  await assertSubjectOffered(levelId, subjectId);
+  await assertStudentEnrolledInSubject(studentId, levelId, subjectId, month);
+
+  const fee = await getEffectiveFee(levelId, subjectId, month);
   const subscriptionFee = fee ? fee.subscriptionFee : new Prisma.Decimal(0);
 
   return prisma.$transaction(async (tx) => {
-    // 1. Validate that the month is not already locked as PER_LESSON
+    // 1. Validate that the subject/month is not already locked as PER_LESSON
     const existingBillingState = await tx.monthlyBillingState.findUnique({
-      where: { studentId_month: { studentId, month } },
+      where: { studentId_subjectId_month: { studentId, subjectId, month } },
     });
 
     if (
@@ -225,7 +241,7 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
       throw new AppError(
         400,
         'MONTH_LOCKED_PER_LESSON',
-        `طريقة المحاسبة لهذا الطالب مسجلة ومقفلة بنظام (الحصة الواحدة) لشهر (${month}). لا يمكن تسجيل اشتراك شهري لنفس الشهر، ويمكن للمدير فقط إعادة ضبط طريقة الدفع للشهر من صفحة ملف الطالب إذا لزم الأمر.`
+        `طريقة المحاسبة لهذه المادة مسجلة ومقفلة بنظام (الحصة الواحدة) لشهر (${month}). لا يمكن تسجيل اشتراك شهري لنفس الشهر، ويمكن للمدير فقط إعادة ضبط طريقة الدفع للشهر من صفحة ملف الطالب إذا لزم الأمر.`
       );
     }
 
@@ -233,6 +249,7 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
     const existingPerLessonCharge = await tx.charge.findFirst({
       where: {
         studentId,
+        subjectId,
         billedMonth: month,
         type: 'PER_LESSON',
         status: { not: 'VOIDED' },
@@ -243,13 +260,14 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
       throw new AppError(
         400,
         'MONTH_LOCKED_PER_LESSON',
-        `طريقة المحاسبة لهذا الطالب مسجلة ومقفلة بنظام (الحصة الواحدة) لشهر (${month}) لوجود رسوم حصص مسجلة. لا يمكن تسجيل اشتراك شهري لنفس الشهر، ويمكن للمدير فقط إعادة ضبط طريقة الدفع للشهر من صفحة ملف الطالب إذا لزم الأمر.`
+        `طريقة المحاسبة لهذه المادة مسجلة ومقفلة بنظام (الحصة الواحدة) لشهر (${month}) لوجود رسوم حصص مسجلة. لا يمكن تسجيل اشتراك شهري لنفس الشهر، ويمكن للمدير فقط إعادة ضبط طريقة الدفع للشهر من صفحة ملف الطالب إذا لزم الأمر.`
       );
     }
 
     const waivedSubscriptionCharge = await tx.charge.findFirst({
       where: {
         studentId,
+        subjectId,
         billedMonth: month,
         type: 'SUBSCRIPTION',
         status: 'WAIVED',
@@ -260,13 +278,13 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
       throw new AppError(
         400,
         'SUBSCRIPTION_WAIVED',
-        `تم إعفاء اشتراك هذا الشهر (${month})، ولا يمكن تسجيل سداد له أو إلغاء الإعفاء.`
+        `تم إعفاء اشتراك هذه المادة لهذا الشهر (${month})، ولا يمكن تسجيل سداد له أو إلغاء الإعفاء.`
       );
     }
 
     // 2. Lock/update billing state to SUBSCRIPTION
     await tx.monthlyBillingState.upsert({
-      where: { studentId_month: { studentId, month } },
+      where: { studentId_subjectId_month: { studentId, subjectId, month } },
       update: {
         method: 'SUBSCRIPTION',
         isConfirmed: true,
@@ -274,6 +292,7 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
       },
       create: {
         studentId,
+        subjectId,
         month,
         method: 'SUBSCRIPTION',
         isConfirmed: true,
@@ -281,10 +300,11 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
       },
     });
 
-    // 3. Check for existing subscription charge in that month
+    // 3. Check for existing subscription charge in that subject/month
     const existingSubCharge = await tx.charge.findFirst({
       where: {
         studentId,
+        subjectId,
         billedMonth: month,
         type: 'SUBSCRIPTION',
         status: { not: 'VOIDED' },
@@ -300,7 +320,7 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
 
     if (existingSubCharge) {
       if (existingSubCharge.status === 'PAID' || (existingSubCharge.payments && existingSubCharge.payments.length > 0)) {
-        throw new AppError(400, 'CHARGE_ALREADY_PAID', 'Subscription for this month is already paid');
+        throw new AppError(400, 'CHARGE_ALREADY_PAID', 'Subscription for this subject/month is already paid');
       }
       chargeRecord = await tx.charge.update({
         where: { id: existingSubCharge.id },
@@ -310,6 +330,8 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
       chargeRecord = await tx.charge.create({
         data: {
           studentId,
+          levelId,
+          subjectId,
           billedMonth: month,
           type: 'SUBSCRIPTION',
           amount: subscriptionFee,
@@ -319,11 +341,12 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
       });
     }
 
-    // 3. Create PaymentGroup and Payment atomically
+    // 4. Create PaymentGroup and Payment atomically
     const entryTimestamp = new Date();
     const group = await tx.paymentGroup.create({
       data: {
         studentId,
+        subjectId,
         receivedOn,
         entryTimestamp,
         recordedById,
@@ -414,9 +437,12 @@ export async function voidPaymentGroup(paymentGroupId: string) {
 /**
  * List payment groups for a student or with filters
  */
-export async function listPaymentGroups(studentId?: string) {
+export async function listPaymentGroups(studentId?: string, subjectId?: string) {
   return prisma.paymentGroup.findMany({
-    where: studentId ? { studentId } : undefined,
+    where: {
+      ...(studentId ? { studentId } : {}),
+      ...(subjectId ? { subjectId } : {}),
+    },
     include: {
       student: {
         select: {
@@ -426,12 +452,20 @@ export async function listPaymentGroups(studentId?: string) {
           deletedAt: true,
         },
       },
+      subject: {
+        select: { id: true, name: true },
+      },
       recordedBy: {
         select: { id: true, name: true, username: true },
       },
       payments: {
         include: {
-          charge: true,
+          charge: {
+            include: {
+              level: { select: { id: true, name: true } },
+              subject: { select: { id: true, name: true } },
+            },
+          },
         },
       },
     },
@@ -444,12 +478,20 @@ export async function getPaymentGroupById(id: string) {
     where: { id },
     include: {
       student: true,
+      subject: {
+        select: { id: true, name: true },
+      },
       recordedBy: {
         select: { id: true, name: true, username: true },
       },
       payments: {
         include: {
-          charge: true,
+          charge: {
+            include: {
+              level: { select: { id: true, name: true } },
+              subject: { select: { id: true, name: true } },
+            },
+          },
         },
       },
     },
