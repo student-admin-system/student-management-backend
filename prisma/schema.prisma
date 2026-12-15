@@ -69,6 +69,35 @@ model Tenant {
   @@map("tenants")
 }
 
+model SuperAdmin {
+  id             String             @id @default(uuid())
+  username       String             @unique
+  passwordHash   String
+  name           String
+  isActive       Boolean            @default(true)
+  sessionVersion Int                @default(0)
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  auditLogs      PlatformAuditLog[]
+
+  @@map("super_admins")
+}
+
+model PlatformAuditLog {
+  id           String     @id @default(uuid())
+  superAdminId String
+  action       String
+  tenantId     String?
+  details      Json?
+  ipAddress    String?
+  createdAt    DateTime   @default(now())
+  superAdmin   SuperAdmin @relation(fields: [superAdminId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, createdAt])
+  @@index([superAdminId, createdAt])
+  @@map("platform_audit_logs")
+}
+
 model User {
   tenantId     String   @default("default-islam-rashad")
   tenant       Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -151,6 +180,7 @@ model LevelSubject {
   subject Subject @relation(fields: [subjectId], references: [id], onDelete: Restrict)
 
   @@unique([levelId, subjectId])
+  @@unique([tenantId, levelId, subjectId])
   @@index([tenantId])
   @@map("level_subjects")
 }
@@ -171,6 +201,7 @@ model Fee {
   subject Subject @relation(fields: [subjectId], references: [id], onDelete: Restrict)
 
   @@unique([levelId, subjectId, month])
+  @@unique([tenantId, levelId, subjectId, month])
   @@index([tenantId])
   @@map("fees")
 }
@@ -226,6 +257,7 @@ model StudentLevelHistory {
   level   Level   @relation(fields: [levelId], references: [id], onDelete: Restrict)
 
   @@unique([studentId, month])
+  @@unique([tenantId, studentId, month])
   @@index([tenantId])
   @@map("student_level_history")
 }
@@ -252,6 +284,7 @@ model StudentSubjectEnrollment {
   subject Subject @relation(fields: [subjectId], references: [id], onDelete: Restrict)
 
   @@unique([studentId, subjectId, month])
+  @@unique([tenantId, studentId, subjectId, month])
   @@unique([levelId, subjectId, subjectStudentNumber])
   @@unique([tenantId, levelId, subjectId, subjectStudentNumber])
   @@index([studentId, month])
@@ -290,6 +323,7 @@ model Lesson {
   attendances Attendance[]
 
   @@unique([levelId, subjectId, date]) // BR-15: At most one lesson per level+subject per date
+  @@unique([tenantId, levelId, subjectId, date])
   @@index([tenantId])
   @@map("lessons")
 }
@@ -331,6 +365,7 @@ model ExamResult {
   student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
 
   @@unique([examId, studentId])
+  @@unique([tenantId, examId, studentId])
   @@index([studentId])
   @@index([tenantId])
   @@map("exam_results")
@@ -376,6 +411,7 @@ model MonthlyBillingState {
   subject Subject @relation(fields: [subjectId], references: [id], onDelete: Restrict)
 
   @@unique([studentId, subjectId, month])
+  @@unique([tenantId, studentId, subjectId, month])
   @@index([tenantId])
   @@map("monthly_billing_states")
 }

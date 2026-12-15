@@ -113,12 +113,11 @@ Monthly billing is streamlined into real-time operational workflows at attendanc
 
 **BR-18 Attendance dates.**
 1. Future dates are never allowed.
-2. Backdating is allowed only within the current and the immediately preceding calendar month. Older dates are rejected for every role, with no Admin override.
+2. Any past date may be backdated; the student must still have been enrolled and Active on that date under BR-20.
 3. Backdated attendance follows the billing rules in BR-02 (billing state is evaluated by the lesson date's month, not today's month).
-4. The student must be Active when the attendance is recorded, and must satisfy BR-20.
-5. Backdated lesson validation: A new lesson can only be created when recording attendance on today's date (Africa/Cairo). For any past date, a lesson must already exist for that combination on that date; if no lesson exists, recording attendance is blocked to prevent ghost lessons from shifting sequential monthly lesson numbering.
+4. Recording attendance may create or reopen the level/subject lesson session for any non-future date when no active session exists.
 
-**BR-19 Scope of the date window.** The window (BR-18) restricts only the creation of new attendance. Voiding attendance, voiding payment groups, and reopening a month remain available to the Admin for any past month.
+**BR-19 Scope of the future-date restriction.** The future-date restriction (BR-18) applies only to creating attendance. Voiding attendance, voiding payment groups, and reopening a month remain available to the Admin for any past month.
 
 **BR-20 Status history.** The system keeps a dated history of every status change. Status changes take effect on the day they are performed (Cairo date) and cannot be backdated. Attendance is valid only on dates when the student was both enrolled and Active.
 
@@ -183,7 +182,7 @@ Monthly billing is streamlined into real-time operational workflows at attendanc
 ### 5.4 Attendance
 - **FR-ATT-01** The user selects date (default today) and combination once. Selections stay fixed while recording students.
 - **FR-ATT-02** Lesson is created when its first valid attendance is saved, identified solely by `(levelId, date)`.
-- **FR-ATT-03** Each rejection shows a clear message: student not Active; future date; before enrollment or inside Inactive period; older than previous month; combination mismatch; duplicate attendance in this lesson.
+- **FR-ATT-03** Each rejection shows a clear message: student not Active; future date; before enrollment or inside Inactive period; combination mismatch; duplicate attendance in this lesson.
 - **FR-ATT-04** Atomic attendance recording according to BR-02:
   - First attendance in month presents: Pay Per-Lesson Now (Default), Attend Unpaid, or Pay Monthly Subscription Now.
   - Subsequent attendances: directly recorded for Subscription; Pay Per-Lesson Now (Default) or Attend Unpaid for Per-Lesson.
@@ -292,3 +291,12 @@ Monthly billing is streamlined into real-time operational workflows at attendanc
 - **D4** Enrollment-date lock applies when student has non-voided attendance or charges.
 - **D6** Terminology: payment group replaces receipt; identified by student, Received On, and total amount.
 - **D7** Lesson Informational Absent List: active students on lesson date in that combination who did not attend.
+
+## 12. Phase 3 — Platform Super Admin
+
+- **FR-PLAT-01** Platform owner has a dedicated database-backed Super Admin identity, login at `/super-admin/login`, and dashboard at `/super-admin`, isolated from tenant `ADMIN`/`ASSISTANT` identities and tokens.
+- **FR-PLAT-02** Platform accounts are created/updated only through a backend CLI against the `SuperAdmin` database table, never bootstrapped from login environment variables. Platform sessions are short-lived and revocable by session version. The owner can change their password and recovery is server-side only.
+- **FR-PLAT-03** Super Admin can search, filter, and paginate tenants; view owner details/status, staff count, active and total student counts; and inspect tenant metrics/user roster read-only without impersonation.
+- **FR-PLAT-04** Super Admin can provision a tenant with its initial owner and business name atomically, edit its name, update owner username/password, and activate/deactivate it. Provisioning creates no academic/financial defaults.
+- **FR-PLAT-05** Super Admin can permanently delete a tenant and its tenant-owned data only after exact-tenant confirmation in the UI. Tenant slug is immutable and validated against reserved values.
+- **FR-PLAT-06** Platform mutations, provisioning, authentication, and inspection are rate-limited/audited as specified by the product decisions. Audit records are persistent. The server-to-server `PLATFORM_TENANT_CREATION_KEY` is never exposed to browser code.

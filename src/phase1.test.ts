@@ -300,6 +300,42 @@ describe('Phase 1 Stage 2 backend enhancements', () => {
     expect(result.informationalAbsentList[0].id).toBe(student.id);
   });
 
+  it('creates a lesson for a past date with no prior session and rejects future attendance', async () => {
+    const { level, subjects } = await createStructure();
+    const student = await createStudent(level.id, [subjects[0].id], `طالب تاريخ سابق ${suffix}`);
+    const past = new Date(`${today}T12:00:00.000Z`);
+    past.setUTCDate(past.getUTCDate() - 1);
+    const pastDate = past.toISOString().slice(0, 10);
+
+    const recorded = await recordAttendance({
+      studentId: student.id,
+      levelId: level.id,
+      subjectId: subjects[0].id,
+      lessonDate: pastDate,
+      billingAction: 'ATTEND_UNPAID',
+      recordedById: adminId,
+    });
+    expect(recorded.lessonDate).toBe(pastDate);
+    expect(await prisma.lesson.findUnique({
+      where: { levelId_subjectId_date: { levelId: level.id, subjectId: subjects[0].id, date: pastDate } },
+    })).toMatchObject({ cancelledAt: null });
+
+    const future = new Date(`${today}T12:00:00.000Z`);
+    future.setUTCDate(future.getUTCDate() + 1);
+    const futureDate = future.toISOString().slice(0, 10);
+    await expect(recordAttendance({
+      studentId: student.id,
+      levelId: level.id,
+      subjectId: subjects[0].id,
+      lessonDate: futureDate,
+      billingAction: 'ATTEND_UNPAID',
+      recordedById: adminId,
+    })).rejects.toMatchObject({ statusCode: 400, code: 'FUTURE_DATE' });
+    expect(await prisma.lesson.findUnique({
+      where: { levelId_subjectId_date: { levelId: level.id, subjectId: subjects[0].id, date: futureDate } },
+    })).toBeNull();
+  });
+
   it('returns accurate recorded and not-yet-attended counts from the attendance route', async () => {
     const { level, subjects } = await createStructure();
     const present = await createStudent(level.id, [subjects[0].id], `طالب حاضر عداد ${suffix}`, 1);

@@ -42,7 +42,7 @@ router.get('/me', authenticate, async (req, res, next) => {
 });
 
 // POST /change-password
-router.post('/change-password', authenticate, validateBody(changePasswordSchema), async (req, res, next) => {
+router.post('/change-password', loginRateLimiter, authenticate, validateBody(changePasswordSchema), async (req, res, next) => {
   try {
     const authReq = req as AuthenticatedRequest;
     const { currentPassword, newPassword } = req.body;

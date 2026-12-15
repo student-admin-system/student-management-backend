@@ -19,6 +19,7 @@ import settingRoutes from './routes/settings';
 import examRoutes from './routes/exams';
 import parentInquiryRoutes from './routes/parentInquiry';
 import tenantRoutes from './routes/tenants';
+import superAdminRoutes from './routes/superAdmin';
 
 const app = express();
 
@@ -91,6 +92,7 @@ app.get(['/', '/api'], (_req, res) => {
 
 // Routes
 app.use('/api/auth', authRoutes);
+app.use('/api/super-admin', superAdminRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/students', studentRoutes);
 app.use('/api/subjects', subjectRoutes);

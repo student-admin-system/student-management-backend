@@ -14,6 +14,11 @@ const tenantModels = new Set([
   'Lesson', 'Exam', 'ExamResult', 'Attendance', 'MonthlyBillingState',
   'Charge', 'PaymentGroup', 'Payment', 'Setting',
 ]);
+const tenantWhereOperations = new Set([
+  'findUnique', 'findUniqueOrThrow', 'findFirst', 'findFirstOrThrow',
+  'findMany', 'count', 'aggregate', 'groupBy',
+  'update', 'updateMany', 'updateManyAndReturn', 'delete', 'deleteMany', 'upsert',
+]);
 
 function addTenantToRow(row: any, tenantId: string): any {
   if (Array.isArray(row)) return row.map((item) => addTenantToRow(item, tenantId));
@@ -39,26 +44,22 @@ function addTenantToRow(row: any, tenantId: string): any {
 
 function tenantArgs(model: string, operation: string, args: any, tenantId: string) {
   const next = { ...args };
-  if (next.where && !['Tenant'].includes(model)) {
-    if (model === 'Setting' && next.where.tenantId_key) {
+  if (tenantWhereOperations.has(operation) && model !== 'Tenant') {
+    const where = next.where ?? {};
+    if (model === 'Setting' && where.tenantId_key) {
       // already tenant-qualified
-    } else if (model === 'Setting' && ['findUnique', 'update', 'delete', 'upsert'].includes(operation) && 'key' in next.where) {
-      next.where = { tenantId_key: { tenantId, key: next.where.key } };
+    } else if (model === 'Setting' && ['findUnique', 'findUniqueOrThrow', 'update', 'delete', 'upsert'].includes(operation) && 'key' in where) {
+      next.where = { tenantId_key: { tenantId, key: where.key } };
     } else {
-      next.where = { ...next.where, tenantId };
+      // Crucially, an absent caller filter still receives tenant scoping.
+      next.where = { ...where, tenantId };
     }
   }
-  if (['create', 'createMany', 'update', 'updateMany'].includes(operation) && next.data) {
+  if (['create', 'createMany', 'createManyAndReturn', 'update', 'updateMany', 'updateManyAndReturn'].includes(operation) && next.data) {
     next.data = addTenantToRow(next.data, tenantId);
   } else if (operation === 'upsert') {
     if (next.create) next.create = addTenantToRow(next.create, tenantId);
-    if (model === 'Setting' && next.where.tenantId_key) {
-      // already tenant-qualified
-    } else if (model === 'Setting' && 'key' in next.where) {
-      next.where = { tenantId_key: { tenantId, key: next.where.key } };
-    } else {
-      next.where = { ...next.where, tenantId };
-    }
+    if (next.update) next.update = addTenantToRow(next.update, tenantId);
   }
   return next;
 }
@@ -66,12 +67,21 @@ function tenantArgs(model: string, operation: string, args: any, tenantId: strin
 const globalForPrisma = globalThis as unknown as { prisma: PrismaClient };
 
 const basePrisma = globalForPrisma.prisma || new PrismaClient();
+// Intentionally bypasses tenant scoping; use only for globally unique identity
+// resolution and explicitly privileged platform administration.
+export const unscopedPrisma = basePrisma;
 export const prisma = basePrisma.$extends({
   query: {
     $allModels: {
       $allOperations({ model, operation, args, query }) {
         const tenantId = getTenantId();
-        if (!tenantId || !tenantModels.has(model)) return query(args);
+        if (!tenantModels.has(model)) return query(args);
+        if (tenantId === null && tenantContext.getStore() === undefined && process.env.NODE_ENV !== 'test') {
+          // A lost/missing request context must fail closed instead of silently
+          // reading or writing every tenant's rows.
+          throw new Error('Tenant context required for tenant-scoped database operation');
+        }
+        if (tenantId === null) return query(args); // explicit platform/system bypass
         return query(tenantArgs(model, operation, args, tenantId));
       },
     },

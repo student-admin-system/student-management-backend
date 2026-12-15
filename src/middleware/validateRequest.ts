@@ -29,7 +29,14 @@ export function validateQuery<T>(schema: ZodSchema<T>) {
       }));
       throw new AppError(400, 'VALIDATION_ERROR', 'Invalid query parameters', details);
     }
-    req.query = result.data as any;
+    // Express 5 exposes `req.query` as a getter without a setter. Define an
+    // own property so downstream handlers receive Zod's coerced/defaulted data.
+    Object.defineProperty(req, 'query', {
+      configurable: true,
+      enumerable: true,
+      writable: true,
+      value: result.data,
+    });
     next();
   };
 }

@@ -1,12 +1,14 @@
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import prisma from '../prisma';
+import prisma, { unscopedPrisma } from '../prisma';
 import { AppError } from '../middleware/errorHandler';
 import { config } from '../config';
 
 export async function login(rawUsername: string, password: string) {
   const username = (rawUsername || '').trim();
-  const user = await prisma.user.findFirst({
+  // Usernames are globally unique, and authentication has not established a
+  // tenant context yet. Make this identity lookup explicitly unscoped.
+  const user = await unscopedPrisma.user.findFirst({
     where: {
       username: {
         equals: username,
@@ -31,7 +33,7 @@ export async function login(rawUsername: string, password: string) {
   const token = jwt.sign(
     { id: user.id, userId: user.id, role: user.role, username: user.username, tenantId: user.tenantId },
     config.jwt.secret,
-    { expiresIn: config.jwt.expiresIn as any }
+    { expiresIn: config.jwt.expiresIn as any, issuer: 'tollabi-tenant', audience: 'tollabi-tenant-api' }
   );
 
   return {

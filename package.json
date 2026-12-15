@@ -11,6 +11,7 @@
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "seed": "tsx prisma/seed.ts",
+    "super-admin:upsert": "tsx scripts/manage-super-admin.ts",
     "test": "vitest"
   },
   "keywords": [],

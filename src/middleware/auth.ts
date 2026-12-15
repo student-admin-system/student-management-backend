@@ -4,7 +4,7 @@ import { config } from '../config';
 import prisma from '../prisma';
 import { AuthenticatedRequest, AuthenticatedUser } from '../types';
 import { AppError } from './errorHandler';
-import { tenantContext } from '../prisma';
+import { tenantContext, unscopedPrisma } from '../prisma';
 
 // ---------- Login Rate Limiter ----------
 interface RateLimitEntry {
@@ -77,6 +77,9 @@ export function authenticate(
       role?: 'ADMIN' | 'ASSISTANT';
       tenantId?: string;
     };
+    if ((payload as any).iss && ((payload as any).iss !== 'tollabi-tenant' || (payload as any).aud !== 'tollabi-tenant-api')) {
+      return next(new AppError(401, 'UNAUTHORIZED', 'Invalid or expired token'));
+    }
 
     const targetId = payload.id || payload.userId;
     if (!targetId) {
@@ -84,7 +87,8 @@ export function authenticate(
     }
 
     // Look up user to ensure they still exist and are active
-    prisma.user
+    // Resolve the globally unique identity before entering its tenant scope.
+    unscopedPrisma.user
       .findUnique({ where: { id: targetId } })
       .then((user) => {
         if (!user || !user.isActive || !user.tenantId || payload.tenantId !== user.tenantId) {

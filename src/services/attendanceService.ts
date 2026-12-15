@@ -4,9 +4,7 @@ import {
   getCairoToday,
   getCurrentMonth,
   getMonthFromDate,
-  getPreviousMonth,
   compareDates,
-  compareMonths,
   formatCairoDate,
   isMonthValid,
 } from '../utils/date';
@@ -81,22 +79,12 @@ export async function getMonthlyLessonNumber(
 
 export async function recordAttendance(data: RecordAttendanceInput) {
   const today = getCairoToday();
-  const previousMonth = getPreviousMonth(getCurrentMonth());
 
   // BR-18.1: No future dates
   if (compareDates(data.lessonDate, today) > 0) {
     throw new AppError(400, 'FUTURE_DATE', 'Attendance cannot be recorded for future dates');
   }
-
-  // BR-18.2: Date must be within current or previous month
   const lessonMonth = getMonthFromDate(data.lessonDate);
-  if (compareMonths(lessonMonth, previousMonth) < 0) {
-    throw new AppError(
-      400,
-      'DATE_TOO_OLD',
-      'Attendance can only be recorded for the current or previous month'
-    );
-  }
 
   // Load student
   const student = await prisma.student.findUnique({
@@ -169,38 +157,19 @@ export async function recordAttendance(data: RecordAttendanceInput) {
     lessonMonth
   );
 
-  // Find or create lesson (unique by levelId + subjectId + date)
-  let lesson: { id: string; levelId: string; subjectId: string; date: string; cancelledAt: Date | null } | null;
-  if (data.lessonDate === today) {
-    lesson = await prisma.lesson.upsert({
-      where: {
-        levelId_subjectId_date: {
-          levelId: data.levelId,
-          subjectId: data.subjectId,
-          date: data.lessonDate,
-        },
+  // Find or create a lesson for any non-future date. Historical attendance
+  // must not depend on a session having been pre-created.
+  const lesson = await prisma.lesson.upsert({
+    where: {
+      levelId_subjectId_date: {
+        levelId: data.levelId,
+        subjectId: data.subjectId,
+        date: data.lessonDate,
       },
-      update: { cancelledAt: null },
-      create: { levelId: data.levelId, subjectId: data.subjectId, date: data.lessonDate },
-    });
-  } else {
-    lesson = await prisma.lesson.findUnique({
-      where: {
-        levelId_subjectId_date: {
-          levelId: data.levelId,
-          subjectId: data.subjectId,
-          date: data.lessonDate,
-        },
-      },
-    });
-    if (!lesson || lesson.cancelledAt) {
-      throw new AppError(
-        400,
-        'NO_LESSON_ON_DATE',
-        'لا توجد حصة لهذه المادة في هذا المستوى بالتاريخ المحدد. لا يمكن تسجيل الحضور.'
-      );
-    }
-  }
+    },
+    update: { cancelledAt: null },
+    create: { levelId: data.levelId, subjectId: data.subjectId, date: data.lessonDate },
+  });
 
   // BR-15: At most one attendance per student per lesson
   const existingAttendance = await prisma.attendance.findFirst({

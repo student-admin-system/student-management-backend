@@ -15,6 +15,7 @@ Express 5 + TypeScript + Prisma + PostgreSQL REST API for **طلّابي (Tollab
   - `prisma.ts` — Shared `PrismaClient` instance
   - `routes/` — Thin Express routers with Zod validation: `auth.ts`, `users.ts`, `students.ts`, `subjects.ts`, `fees.ts`, `attendance.ts`, `billing.ts`, `charges.ts`, `payments.ts`, `reports.ts`, `dashboard.ts`, `settings.ts`, `exams.ts`, `parentInquiry.ts`
   - `services/` — Business logic and Prisma transactions: `attendanceService.ts`, `authService.ts`, `billingService.ts`, `chargeService.ts`, `dashboardService.ts`, `examService.ts`, `feeService.ts`, `parentInquiryService.ts`, `paymentService.ts`, `reportService.ts`, `settingsService.ts`, `studentService.ts`, `subjectService.ts`, `userService.ts`
+- `scripts/manage-super-admin.ts` — Interactive/secret-environment CLI to create or update a database-backed Super Admin.
   - `middleware/` — `auth.ts` (`authenticate`, `requireAdmin`, `requireAdminOrAssistant`, `loginRateLimiter`, `clearLoginAttempts`), `errorHandler.ts` (`AppError`, `errorHandler`), `validateRequest.ts` (`validateBody`, `validateQuery`), `parentInquiryRateLimit.ts`
   - `utils/` — `arabic.ts` (`normalizeArabic`), `date.ts` (`Africa/Cairo` date/month helpers), `pagination.ts`
   - `types/` — Request/user TypeScript definitions and `embedded-postgres.d.ts`
@@ -23,7 +24,7 @@ Express 5 + TypeScript + Prisma + PostgreSQL REST API for **طلّابي (Tollab
 
 ## Core Models & Relations (`prisma/schema.prisma`)
 
-- `Tenant` (`name`, immutable unique `slug`, `isActive`) owns all tenant data. Each tenant-owned row has `tenantId`; auth validates the JWT tenant claim against the DB user and active tenant, then Prisma query middleware scopes every model operation. Raw SQL must include an explicit tenant filter. `User` (`role`: `ADMIN` | `ASSISTANT`, `isActive`, global unique username) belongs to one tenant; an Admin manages only that tenant's assistants.
+- `Tenant` (`name`, immutable unique `slug`, `isActive`) owns all tenant data. Each tenant-owned row has `tenantId`; auth validates the JWT tenant claim against the DB user and active tenant, then Prisma query middleware scopes every model operation. Raw SQL must include an explicit tenant filter. `User` (`role`: `ADMIN` | `ASSISTANT`, `isActive`, global unique username) belongs to one tenant; an Admin manages only that tenant's assistants. `SuperAdmin` is a separate platform identity table with independent authentication and no tenant scope; `PlatformAuditLog` persists platform actions.
 - `Subject` is independent of `Level`; `LevelSubject` (unique `[levelId, subjectId]`) defines the subjects offered within each level. `Subject` also owns exams.
 - `Level` is the student's single stage/grade and has many subject offerings, subject enrollments, fees (unique `[levelId, subjectId, month]`), lessons (unique `[levelId, subjectId, date]`, optional `cancelledAt` soft-cancels empty sessions), and exams.
 - `Student` (`studentNumber` sequence, `normalizedName`, `enrollmentDate` `YYYY-MM-DD`, `status` `ACTIVE` | `INACTIVE`, `deletedAt` soft delete) →
@@ -40,9 +41,10 @@ Express 5 + TypeScript + Prisma + PostgreSQL REST API for **طلّابي (Tollab
 
 ## Key Endpoints (under `/api`)
 
-All endpoints except `/health`, `/api/health`, `/api/auth/login`, and public `/api/parent-inquiry/:slug` routes require authentication (`Authorization: Bearer <jwt>`); `POST /api/tenants` instead requires the platform provisioning key.
+All endpoints except `/health`, `/api/health`, `/api/auth/login`, `/api/super-admin/login`, and public `/api/parent-inquiry/:slug` routes require authentication (`Authorization: Bearer <jwt>`); `POST /api/tenants` instead requires the platform provisioning key.
 
 - `POST /api/auth/login` — Rate-limited (`loginRateLimiter`: 10 attempts / 15 min in production; skipped for localhost in non-production), clears attempts on success. Also `GET /api/auth/me`, `POST /api/auth/change-password`.
+- `/api/super-admin` — Dedicated database-backed Super Admin login (`POST /login`), profile/password change, and tenant lifecycle/inspection endpoints. Login and mutations are rate-limited; platform JWTs require a dedicated `PLATFORM_JWT_SECRET` distinct from tenant `JWT_SECRET`.
 - `GET /api/parent-inquiry/:slug` and `POST /api/parent-inquiry/:slug` — **Public**, tenant-slug-scoped portal metadata/inquiry by `phone` and optional `month` (`YYYY-MM`). Unknown/inactive slugs share a generic not-found response. `POST /api/parent-inquiry` is intentionally disabled; `GET /legacy-target` only indicates whether one active tenant exists. Inquiries are rate-limited (max **8** requests per **15 minutes** per IP) and normalize Arabic/Persian numerals.
 - `POST /api/tenants` — Platform-only tenant/owner creation endpoint for future onboarding, gated by server-side `PLATFORM_TENANT_CREATION_KEY` (`X-Platform-Tenant-Key`; never expose to browser clients); requires name, validated immutable slug, global username, and owner password.
 - `/api/users` — Admin-only assistant account CRUD and password resets.
@@ -80,3 +82,12 @@ npm run seed                                 # Run prisma/seed.ts via tsx
 - Historical finance totals are based on billed month and subject/level charge/payment data, not only on whether the student remains enrolled in that month. Safely attributable legacy null-subject charges are included; ambiguous ones must remain visible in an unassigned summary row instead of being silently dropped or double-counted.
 - Name search is token-based and order-independent. Normalize both query and stored Arabic names; legacy rows may have an empty `normalizedName`, so search must also handle normalized `fullName`.
 - Business dates/months use Cairo helpers; numeric pagination defaults to 20 and responses expose `page`, `pageSize`, `total`, and `totalPages`.
+
+## Phase 3 platform administration
+
+- Platform identities live in `SuperAdmin` and never in tenant `User`; platform JWTs use a separate signing secret, issuer/audience, two-hour default expiry, and `sessionVersion` revocation. Tenant tokens are rejected by platform middleware and platform-issued tokens by tenant middleware.
+- There is no environment-variable account bootstrap or login fallback. Manage accounts only in the `SuperAdmin` table with `npm run super-admin:upsert -- --username <username> [--name <name>] [--active|--inactive]`; the CLI requests a password without echo. For automation, `SUPER_ADMIN_PASSWORD` may be provided through a protected environment injection. Password changes increment `sessionVersion`, invalidating prior sessions.
+- `PLATFORM_JWT_SECRET` is required at runtime and must be a unique high-entropy secret distinct from `JWT_SECRET`; platform login fails closed when it is missing or matches the tenant JWT secret. `PLATFORM_JWT_EXPIRES_IN` defaults to `2h`. Never expose these secrets to frontend code.
+- `PLATFORM_TENANT_CREATION_KEY` remains backend-only for trusted server-to-server `POST /api/tenants`; browser dashboard creation uses authenticated `/api/super-admin/tenants` and never receives that key.
+- Platform administration endpoints require `authenticatePlatform`; the platform service explicitly clears tenant context before cross-tenant queries. Keep every such query intentional and record administrative actions in `PlatformAuditLog`.
+- **Emergency password recovery:** run the upsert CLI from `student-management-backend/` against the intended database using its `DATABASE_URL`, with `--username` set to the verified account and a new hidden interactive password; add `--active` if reactivation is authorized. The CLI hashes at bcrypt cost 12 and increments `sessionVersion`. Never put plaintext passwords in command arguments, SQL, logs, source control, or browser code. Verify the target database before running; production use requires approved access to its secret-injected `DATABASE_URL`.

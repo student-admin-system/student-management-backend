@@ -16,4 +16,8 @@ export const config = {
   },
   defaultBusinessName: process.env.DEFAULT_BUSINESS_NAME || 'Business',
   platformTenantCreationKey: process.env.PLATFORM_TENANT_CREATION_KEY || '',
+  platformJwt: {
+    secret: process.env.PLATFORM_JWT_SECRET || '',
+    expiresIn: process.env.PLATFORM_JWT_EXPIRES_IN || '2h',
+  },
 };
