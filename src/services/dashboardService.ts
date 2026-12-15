@@ -22,7 +22,7 @@ export async function getAdminDashboard() {
     }),
 
     // Students with unconfirmed billing (D5)
-    getUnconfirmedBillingList(currentMonth),
+    getUnconfirmedBillingList(currentMonth, { pageSize: 1 }),
 
     // Total outstanding balance across all students
     prisma.charge.findMany({
@@ -77,7 +77,7 @@ export async function getAdminDashboard() {
     activeStudentsCount,
     attendanceTodayCount: attendanceCount,
     todayAttendanceCount: attendanceCount,
-    unconfirmedBillingCount: unconfirmedList.length,
+    unconfirmedBillingCount: unconfirmedList.total,
     totalOutstanding: totalOutstanding.toString(),
     totalOutstandingBalance: totalOutstanding.toString(),
     todayCollections: todayCollections.toString(),

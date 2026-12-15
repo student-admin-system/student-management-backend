@@ -34,10 +34,17 @@ const changeMethodSchema = z.object({
 });
 
 // GET /api/billing/selection & /api/billing/candidates
+const billingQueryOptions = (req: any) => ({
+  search: req.query.search as string | undefined,
+  q: req.query.q as string | undefined,
+  page: req.query.page as string | undefined,
+  pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
+});
+
 const selectionHandler = async (req: any, res: any, next: any) => {
   try {
     const month = (req.query.month as string) || getCurrentMonth();
-    const list = await billingService.getBillingSelectionList(month);
+    const list = await billingService.getBillingSelectionList(month, billingQueryOptions(req));
     res.json(list);
   } catch (error) {
     next(error);
@@ -51,7 +58,7 @@ router.get('/candidates', requireAdmin, selectionHandler);
 router.get('/unconfirmed', requireAdmin, async (req, res, next) => {
   try {
     const month = (req.query.month as string) || getCurrentMonth();
-    const list = await billingService.getUnconfirmedBillingList(month);
+    const list = await billingService.getUnconfirmedBillingList(month, billingQueryOptions(req));
     res.json(list);
   } catch (error) {
     next(error);

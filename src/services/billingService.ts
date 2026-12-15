@@ -7,6 +7,8 @@ import {
   isMonthValid,
 } from '../utils/date';
 import { getEffectiveFee } from './feeService';
+import { buildPaginatedResponse, parsePagination } from '../utils/pagination';
+import { normalizeArabic } from '../utils/arabic';
 import {
   BillingMethod,
   ChargeSource,
@@ -48,7 +50,14 @@ export interface BillingConfirmation {
  * Lists all Active students except those enrolled in the target month (BR-10.1).
  * Includes suggestion from previous month (BR-10.2).
  */
-export async function getBillingSelectionList(month: string): Promise<StudentBillingSelectionItem[]> {
+export interface BillingListOptions {
+  search?: string;
+  q?: string;
+  page?: string | number;
+  pageSize?: string | number;
+}
+
+async function buildBillingSelectionItems(month: string): Promise<StudentBillingSelectionItem[]> {
   if (!isMonthValid(month)) {
     throw new AppError(400, 'INVALID_MONTH', 'Invalid month format (YYYY-MM)');
   }
@@ -145,12 +154,57 @@ export async function getBillingSelectionList(month: string): Promise<StudentBil
   return data;
 }
 
+function matchesBillingSearch(item: StudentBillingSelectionItem, search: string): boolean {
+  const trimmed = search.trim();
+  if (!trimmed) return true;
+  if (/^\d+$/.test(trimmed) && item.studentNumber === parseInt(trimmed, 10)) return true;
+  const tokens = normalizeArabic(trimmed).split(/\s+/).filter(Boolean);
+  const haystack = normalizeArabic(`${item.fullName} ${item.subjectName} ${item.levelName}`);
+  return tokens.every((token) => haystack.includes(token));
+}
+
+function filterAndPaginateBillingItems(
+  items: StudentBillingSelectionItem[],
+  month: string,
+  options: BillingListOptions
+) {
+  const { page, pageSize } = parsePagination({
+    page: options.page,
+    pageSize: options.pageSize,
+  });
+  const search = options.search ?? options.q ?? '';
+  const filtered = search.trim()
+    ? items.filter((item) => matchesBillingSearch(item, search))
+    : items;
+  const start = (page - 1) * pageSize;
+  const paged = filtered.slice(start, start + pageSize);
+
+  return {
+    ...buildPaginatedResponse(paged, filtered.length, { page, pageSize }),
+    month,
+    items: paged,
+  };
+}
+
+/**
+ * Get monthly billing selection list for a given month (BR-10).
+ * One row per (student, subject) because billing is tracked per subject.
+ * Lists all Active students except those enrolled in the target month (BR-10.1).
+ * Includes suggestion from previous month (BR-10.2).
+ * Supports search and pagination (20 per page by default).
+ */
+export async function getBillingSelectionList(month: string, options: BillingListOptions = {}) {
+  const items = await buildBillingSelectionItems(month);
+  return filterAndPaginateBillingItems(items, month, options);
+}
+
 /**
  * Get unconfirmed billing list for a month (BR-10.6, FR-RPT-06).
  */
-export async function getUnconfirmedBillingList(month: string) {
-  const selectionList = await getBillingSelectionList(month);
-  return selectionList.filter((item) => !item.isConfirmed);
+export async function getUnconfirmedBillingList(month: string, options: BillingListOptions = {}) {
+  const allItems = await buildBillingSelectionItems(month);
+  const unconfirmed = allItems.filter((item) => !item.isConfirmed);
+  return filterAndPaginateBillingItems(unconfirmed, month, options);
 }
 
 async function applyCurrentMonthBillingMethod(

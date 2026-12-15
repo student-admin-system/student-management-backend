@@ -26,6 +26,8 @@ router.get('/debtors', requireAdminOrAssistant, async (req, res, next) => {
     const list = await reportService.getDebtorsList({
       subjectId: req.query.subjectId as string | undefined,
       levelId: req.query.levelId as string | undefined,
+      search: req.query.search as string | undefined,
+      q: req.query.q as string | undefined,
       page: req.query.page as string | undefined,
       pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
     }, authReq.user!.role);
@@ -88,6 +90,25 @@ router.get('/attendance', async (req, res, next) => {
   }
 });
 
+// GET /api/reports/waived (Admin + Assistant) - dedicated waived charges report
+router.get('/waived', requireAdminOrAssistant, async (req, res, next) => {
+  try {
+    const report = await reportService.getWaivedChargesReport({
+      levelId: req.query.levelId as string | undefined,
+      subjectId: req.query.subjectId as string | undefined,
+      month: (req.query.month || req.query.billedMonth) as string | undefined,
+      billedMonth: req.query.billedMonth as string | undefined,
+      search: req.query.search as string | undefined,
+      q: req.query.q as string | undefined,
+      page: req.query.page as string | undefined,
+      pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
+    });
+    res.json(report);
+  } catch (error) {
+    next(error);
+  }
+});
+
 // GET /api/reports/financial?month=... (Admin only - PERM-15, D1)
 router.get('/financial', requireAdmin, async (req, res, next) => {
   try {
@@ -103,7 +124,12 @@ router.get('/financial', requireAdmin, async (req, res, next) => {
 router.get('/collections', async (req, res, next) => {
   try {
     const date = (req.query.date as string) || getCairoToday();
-    const report = await reportService.getDailyCollections(date);
+    const report = await reportService.getDailyCollections(date, {
+      search: req.query.search as string | undefined,
+      q: req.query.q as string | undefined,
+      page: req.query.page as string | undefined,
+      pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
+    });
     res.json(report);
   } catch (error) {
     next(error);
@@ -114,7 +140,12 @@ router.get('/collections', async (req, res, next) => {
 router.get('/unconfirmed', requireAdmin, async (req, res, next) => {
   try {
     const month = (req.query.month as string) || getCurrentMonth();
-    const report = await reportService.getUnconfirmedReport(month);
+    const report = await reportService.getUnconfirmedReport(month, {
+      search: req.query.search as string | undefined,
+      q: req.query.q as string | undefined,
+      page: req.query.page as string | undefined,
+      pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
+    });
     res.json(report);
   } catch (error) {
     next(error);

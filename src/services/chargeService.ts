@@ -1,6 +1,8 @@
 import prisma from '../prisma';
 import { AppError } from '../middleware/errorHandler';
-import { ChargeStatus, ChargeType, Role } from '@prisma/client';
+import { ChargeStatus, ChargeType, Prisma, Role } from '@prisma/client';
+import { buildPaginatedResponse, parsePagination } from '../utils/pagination';
+import { normalizeArabic } from '../utils/arabic';
 
 export interface ListChargesParams {
   studentId?: string;
@@ -9,6 +11,42 @@ export interface ListChargesParams {
   type?: ChargeType;
   levelId?: string;
   subjectId?: string;
+  search?: string;
+  q?: string;
+  page?: string | number;
+  pageSize?: string | number;
+}
+
+function buildChargeStudentSearch(search?: string): Prisma.StudentWhereInput | null {
+  const trimmed = (search ?? '').trim();
+  if (!trimmed) return null;
+  const phoneDigits = trimmed.replace(/[\s\-+]/g, '');
+  if (/^\d{6,}$/.test(phoneDigits)) {
+    return {
+      OR: [
+        { studentPhone: { contains: phoneDigits } },
+        { guardianPhone: { contains: phoneDigits } },
+      ],
+    };
+  }
+  const tokens = normalizeArabic(trimmed).split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return null;
+  const tokenClauses: Prisma.StudentWhereInput[] = tokens.map((token) => ({
+    OR: [
+      { normalizedName: { contains: token, mode: 'insensitive' } },
+      { fullName: { contains: token, mode: 'insensitive' } },
+    ],
+  }));
+  const numeric = /^\d+$/.test(trimmed) ? parseInt(trimmed, 10) : null;
+  if (numeric !== null) {
+    return {
+      OR: [
+        { studentNumber: numeric },
+        ...(tokenClauses.length === 1 ? tokenClauses : [{ AND: tokenClauses }]),
+      ],
+    };
+  }
+  return tokenClauses.length === 1 ? tokenClauses[0] : { AND: tokenClauses };
 }
 
 const chargeInclude = {
@@ -31,7 +69,11 @@ const chargeInclude = {
 } as const;
 
 export async function listCharges(params: ListChargesParams) {
-  const where: any = {};
+  const { page, pageSize } = parsePagination({
+    page: params.page,
+    pageSize: params.pageSize,
+  });
+  const where: Prisma.ChargeWhereInput = {};
   if (params.studentId) where.studentId = params.studentId;
   if (params.billedMonth) where.billedMonth = params.billedMonth;
   if (params.status) where.status = params.status;
@@ -39,28 +81,43 @@ export async function listCharges(params: ListChargesParams) {
   if (params.levelId) where.levelId = params.levelId;
   if (params.subjectId) where.subjectId = params.subjectId;
 
-  const charges = await prisma.charge.findMany({
-    where,
-    include: {
-      student: {
-        select: {
-          id: true,
-          studentNumber: true,
-          fullName: true,
-          deletedAt: true,
-        },
-      },
-      ...chargeInclude,
-    },
-    orderBy: { createdAt: 'desc' },
-  });
+  const searchWhere = buildChargeStudentSearch(params.search ?? params.q);
+  if (searchWhere) {
+    where.student = { is: searchWhere };
+  }
 
-  return charges.map((c) => ({
+  const [total, charges] = await Promise.all([
+    prisma.charge.count({ where }),
+    prisma.charge.findMany({
+      where,
+      include: {
+        student: {
+          select: {
+            id: true,
+            studentNumber: true,
+            fullName: true,
+            deletedAt: true,
+          },
+        },
+        ...chargeInclude,
+      },
+      orderBy: { createdAt: 'desc' },
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
+  ]);
+
+  const data = charges.map((c) => ({
     ...c,
     subjectName: c.subject?.name ?? null,
     levelName: c.level?.name ?? null,
     payment: c.payments[0] ?? null,
   }));
+
+  return {
+    ...buildPaginatedResponse(data, total, { page, pageSize }),
+    charges: data,
+  };
 }
 
 export async function getChargeById(id: string) {

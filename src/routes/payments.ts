@@ -32,7 +32,12 @@ router.get('/', async (req, res, next) => {
     }
     const studentId = req.query.studentId as string | undefined;
     const subjectId = req.query.subjectId as string | undefined;
-    const paymentGroups = await paymentService.listPaymentGroups(studentId, subjectId);
+    const paymentGroups = await paymentService.listPaymentGroups(studentId, subjectId, {
+      search: req.query.search as string | undefined,
+      q: req.query.q as string | undefined,
+      page: req.query.page as string | undefined,
+      pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
+    });
     res.json(paymentGroups);
   } catch (error) {
     next(error);

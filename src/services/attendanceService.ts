@@ -13,6 +13,7 @@ import {
 import { getEffectiveFee } from './feeService';
 import { Prisma } from '@prisma/client';
 import { buildPaginatedResponse, parsePagination } from '../utils/pagination';
+import { normalizeArabic } from '../utils/arabic';
 import {
   activeEnrollmentWhere,
   assertStudentEnrolledInSubject,
@@ -528,41 +529,149 @@ export async function voidAttendance(
   }
 
   const perLessonCharges = attendance.charges.filter((c) => c.type === 'PER_LESSON');
+  const hadPaidPerLesson = perLessonCharges.some(
+    (charge) => charge.status === 'PAID' || (charge.payments && charge.payments.length > 0)
+  );
+  const now = new Date();
 
-  for (const charge of perLessonCharges) {
-    if (charge.status === 'PAID' || (charge.payments && charge.payments.length > 0)) {
-      throw new AppError(
-        400,
-        'CHARGE_PAID',
-        'Cannot void attendance because the Per-Lesson charge is Paid. Void the payment group first.'
-      );
-    }
-  }
-
-  await prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     await tx.attendance.update({
       where: { id: attendanceId },
-      data: { isVoided: true, voidedAt: new Date() },
+      data: { isVoided: true, voidedAt: now },
     });
 
+    let voidedPayments = 0;
+    const affectedPaymentGroups = new Set<string>();
+
+    // Per-lesson billing: whether the lesson charge is PAID or deferred/unpaid,
+    // cancelling attendance voids both any payment(s) and the charge itself so no
+    // debt remains for that lesson. Monthly subscription charges are left intact.
     for (const charge of perLessonCharges) {
-      if (charge.status === 'UNPAID' || charge.status === 'WAIVED') {
-        await tx.charge.update({
-          where: { id: charge.id },
-          data: { status: 'VOIDED', voidedAt: new Date() },
+      const activePayments = charge.payments ?? [];
+      if (activePayments.length > 0) {
+        await tx.payment.updateMany({
+          where: { chargeId: charge.id, isVoided: false },
+          data: { isVoided: true, voidedAt: now },
+        });
+        voidedPayments += activePayments.length;
+        for (const payment of activePayments) {
+          if (payment.paymentGroupId) {
+            affectedPaymentGroups.add(payment.paymentGroupId);
+          }
+        }
+      }
+
+      await tx.charge.update({
+        where: { id: charge.id },
+        data: { status: 'VOIDED', voidedAt: now },
+      });
+    }
+
+    // Keep payment groups consistent after voiding their per-lesson payments:
+    // recalculate totals for mixed groups, or void groups left with no active payments.
+    for (const paymentGroupId of affectedPaymentGroups) {
+      const remainingPayments = await tx.payment.findMany({
+        where: { paymentGroupId, isVoided: false },
+        select: { amount: true },
+      });
+      if (remainingPayments.length === 0) {
+        await tx.paymentGroup.update({
+          where: { id: paymentGroupId },
+          data: { isVoided: true, voidedAt: now },
+        });
+      } else {
+        const totalAmount = remainingPayments.reduce(
+          (sum, payment) => sum.add(payment.amount),
+          new Prisma.Decimal(0)
+        );
+        await tx.paymentGroup.update({
+          where: { id: paymentGroupId },
+          data: { totalAmount },
         });
       }
     }
+
+    // Auto-cancel an empty lesson session when no non-voided attendance remains,
+    // so it no longer appears as an absent lesson or shifts monthly lesson numbers.
+    const remainingAttendanceCount = await tx.attendance.count({
+      where: { lessonId: attendance.lessonId, isVoided: false },
+    });
+    let lessonDeleted = false;
+    if (remainingAttendanceCount === 0) {
+      // Attendance.lessonId is Restrict, so remove the (now voided) attendance
+      // rows before removing the empty lesson. Charges keep their history via
+      // Charge.attendanceId onDelete: SetNull.
+      await tx.attendance.deleteMany({ where: { lessonId: attendance.lessonId } });
+      await tx.lesson.delete({ where: { id: attendance.lessonId } });
+      lessonDeleted = true;
+    }
+
+    return { voidedPayments, lessonDeleted };
   });
 
-  return { voided: true };
+  return {
+    voided: true,
+    lessonDeleted: result.lessonDeleted,
+    voidedChargesCount: perLessonCharges.length,
+    voidedPaymentsCount: result.voidedPayments,
+    hadPaidPerLesson,
+  };
 }
 
 // ---------------------------------------------------------------------------
 // getLessonAttendance — attendees and absent list for a level+subject lesson
 // ---------------------------------------------------------------------------
 
-export async function getLessonAttendance(levelId: string, subjectId: string, date: string) {
+export interface LessonAttendanceOptions {
+  page?: string | number;
+  pageSize?: string | number;
+  recordedPage?: string | number;
+  absentPage?: string | number;
+  q?: string;
+  search?: string;
+}
+
+function normalizePageNumber(value: string | number | undefined, fallback: number): number {
+  const parsed = typeof value === 'number' ? value : parseInt(String(value ?? ''), 10);
+  if (Number.isNaN(parsed) || parsed < 1) return fallback;
+  return parsed;
+}
+
+function buildPaginationMeta(page: number, pageSize: number, totalItems: number) {
+  return {
+    page,
+    pageSize,
+    totalItems,
+    totalPages: Math.ceil(totalItems / pageSize) || 1,
+  };
+}
+
+export async function getLessonAttendance(
+  levelId: string,
+  subjectId: string,
+  date: string,
+  options: LessonAttendanceOptions = {}
+) {
+  const { page, pageSize } = parsePagination({
+    page: options.page,
+    pageSize: options.pageSize,
+  });
+  const recordedPage = normalizePageNumber(options.recordedPage, page);
+  const absentPage = normalizePageNumber(options.absentPage, page);
+  const searchTerm = (options.q ?? options.search ?? '').trim();
+  const numericSearch = /^\d+$/.test(searchTerm) ? parseInt(searchTerm, 10) : null;
+  const nameTokens = normalizeArabic(searchTerm).split(/\s+/).filter(Boolean);
+
+  const matchesSearch = (student: { studentNumber: number; fullName: string }) => {
+    if (!searchTerm) return true;
+    if (numericSearch !== null && student.studentNumber === numericSearch) return true;
+    const normalizedName = normalizeArabic(student.fullName);
+    return nameTokens.every(
+      (token) =>
+        normalizedName.includes(token) || student.fullName.toLowerCase().includes(token.toLowerCase())
+    );
+  };
+
   const lesson = await prisma.lesson.findUnique({
     where: { levelId_subjectId_date: { levelId, subjectId, date } },
     include: {
@@ -591,12 +700,20 @@ export async function getLessonAttendance(levelId: string, subjectId: string, da
   });
 
   if (!lesson) {
+    const emptyRecordedPagination = buildPaginationMeta(recordedPage, pageSize, 0);
+    const emptyAbsentPagination = buildPaginationMeta(absentPage, pageSize, 0);
     return {
       lesson: null,
       lessonExists: false,
       lessonNumber: 0,
       attendances: [],
       informationalAbsentList: [],
+      recordedStudentIds: [],
+      recordedTotal: 0,
+      absentTotal: 0,
+      pagination: emptyRecordedPagination,
+      recordedPagination: emptyRecordedPagination,
+      absentPagination: emptyAbsentPagination,
       levelId,
       subjectId,
       date,
@@ -630,6 +747,7 @@ export async function getLessonAttendance(levelId: string, subjectId: string, da
         select: { status: true },
       },
     },
+    orderBy: { studentNumber: 'asc' },
   });
 
   const attendedStudentIds = new Set(lesson.attendances.map((a) => a.studentId));
@@ -641,16 +759,51 @@ export async function getLessonAttendance(levelId: string, subjectId: string, da
     return !attendedStudentIds.has(s.id);
   });
 
+  const filteredAttendances = lesson.attendances.filter((att) =>
+    matchesSearch(att.student)
+  );
+  const filteredAbsentStudents = absentStudents.filter((student) =>
+    matchesSearch(student)
+  );
+
+  const recordedStart = (recordedPage - 1) * pageSize;
+  const absentStart = (absentPage - 1) * pageSize;
+  const pagedAttendances = filteredAttendances.slice(
+    recordedStart,
+    recordedStart + pageSize
+  );
+  const pagedAbsentStudents = filteredAbsentStudents.slice(
+    absentStart,
+    absentStart + pageSize
+  );
+
+  const recordedPagination = buildPaginationMeta(
+    recordedPage,
+    pageSize,
+    filteredAttendances.length
+  );
+  const absentPagination = buildPaginationMeta(
+    absentPage,
+    pageSize,
+    filteredAbsentStudents.length
+  );
+
   return {
     lesson,
     lessonExists: true,
     lessonNumber,
-    attendances: lesson.attendances,
-    informationalAbsentList: absentStudents.map((s) => ({
+    attendances: pagedAttendances,
+    informationalAbsentList: pagedAbsentStudents.map((s) => ({
       id: s.id,
       studentNumber: s.studentNumber,
       fullName: s.fullName,
     })),
+    recordedStudentIds: lesson.attendances.map((attendance) => attendance.studentId),
+    recordedTotal: filteredAttendances.length,
+    absentTotal: filteredAbsentStudents.length,
+    pagination: recordedPagination,
+    recordedPagination,
+    absentPagination,
   };
 }
 
@@ -685,10 +838,7 @@ export async function getStudentAttendanceReport(
       status: true,
       level: true,
       subjectEnrollments: {
-        where: {
-          ...enrollmentCoverageWhere(month),
-          ...(options.subjectId ? { subjectId: options.subjectId } : {}),
-        },
+        where: enrollmentCoverageWhere(month),
         include: { subject: true },
         orderBy: { subjectStudentNumber: 'asc' },
       },
@@ -704,8 +854,18 @@ export async function getStudentAttendanceReport(
     throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
   }
 
-  const subjects = student.subjectEnrollments.map((enrollment) => enrollment.subject);
+  const allEnrollments = student.subjectEnrollments;
+  const enrolledSubjects = allEnrollments.map((enrollment) => ({
+    subjectId: enrollment.subjectId,
+    subjectName: enrollment.subject.name,
+    subjectStudentNumber: enrollment.subjectStudentNumber,
+  }));
+  const selectedEnrollments = options.subjectId
+    ? allEnrollments.filter((enrollment) => enrollment.subjectId === options.subjectId)
+    : allEnrollments;
+  const subjects = selectedEnrollments.map((enrollment) => enrollment.subject);
   const subjectIds = subjects.map((subject) => subject.id);
+  const selectedSubjectId = options.subjectId ?? null;
   const studentSummary = {
     id: student.id,
     studentNumber: student.studentNumber,
@@ -720,10 +880,22 @@ export async function getStudentAttendanceReport(
       : '',
   };
 
+  const buildEmptyBreakdown = () =>
+    selectedEnrollments.map((enrollment) => ({
+      subjectId: enrollment.subjectId,
+      subjectName: enrollment.subject.name,
+      totalHeld: 0,
+      totalAttended: 0,
+      totalAbsent: 0,
+    }));
+
   const emptyResponse = () => ({
     ...buildPaginatedResponse([], 0, { page, pageSize }),
     student: studentSummary,
     summary: { totalHeld: 0, totalAttended: 0, totalAbsent: 0 },
+    subjectBreakdown: buildEmptyBreakdown(),
+    selectedSubjectId,
+    subjects: enrolledSubjects,
     records: [],
     lessons: [],
   });
@@ -829,6 +1001,45 @@ export async function getStudentAttendanceReport(
   const totalAttended = attendanceByLesson.size;
   const totalAbsent = Math.max(total - totalAttended, 0);
 
+  const breakdownBySubject = new Map<
+    string,
+    {
+      subjectId: string;
+      subjectName: string;
+      totalHeld: number;
+      totalAttended: number;
+      totalAbsent: number;
+    }
+  >();
+  for (const enrollment of selectedEnrollments) {
+    breakdownBySubject.set(enrollment.subjectId, {
+      subjectId: enrollment.subjectId,
+      subjectName: enrollment.subject.name,
+      totalHeld: 0,
+      totalAttended: 0,
+      totalAbsent: 0,
+    });
+  }
+  for (const lesson of eligibleLessons) {
+    let entry = breakdownBySubject.get(lesson.subjectId);
+    if (!entry) {
+      entry = {
+        subjectId: lesson.subjectId,
+        subjectName: lesson.subject.name,
+        totalHeld: 0,
+        totalAttended: 0,
+        totalAbsent: 0,
+      };
+      breakdownBySubject.set(lesson.subjectId, entry);
+    }
+    entry.totalHeld += 1;
+    if (attendanceByLesson.has(lesson.id)) {
+      entry.totalAttended += 1;
+    } else {
+      entry.totalAbsent += 1;
+    }
+  }
+
   return {
     ...buildPaginatedResponse(records, total, { page, pageSize }),
     student: studentSummary,
@@ -837,6 +1048,9 @@ export async function getStudentAttendanceReport(
       totalAttended,
       totalAbsent,
     },
+    subjectBreakdown: Array.from(breakdownBySubject.values()),
+    selectedSubjectId,
+    subjects: enrolledSubjects,
     records,
     lessons: records,
   };

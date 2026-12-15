@@ -22,6 +22,8 @@ const registerStudentSchema = z
     guardianPhone: z.string().optional(),
     school: z.string().optional(),
     notes: z.string().optional(),
+    ignoreDuplicates: z.boolean().optional(),
+    idempotencyKey: z.string().trim().max(200).optional(),
   })
   .refine(
     (data) => (data.subjectIds && data.subjectIds.length > 0) || !!data.subjectId,
@@ -77,7 +79,16 @@ router.get('/', async (req, res, next) => {
 router.post('/', validateBody(registerStudentSchema), async (req, res, next) => {
   try {
     const authReq = req as AuthenticatedRequest;
-    const result = await studentService.registerStudent(req.body, authReq.user!.id);
+    const headerKey =
+      (req.header('Idempotency-Key') || req.header('X-Idempotency-Key') || '').trim() ||
+      undefined;
+    const result = await studentService.registerStudent(
+      {
+        ...req.body,
+        idempotencyKey: req.body.idempotencyKey || headerKey,
+      },
+      authReq.user!.id
+    );
     res.status(201).json(result);
   } catch (error) {
     next(error);

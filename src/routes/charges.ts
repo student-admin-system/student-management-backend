@@ -23,6 +23,10 @@ router.get('/', async (req, res, next) => {
       type: req.query.type as ChargeType | undefined,
       levelId: req.query.levelId as string | undefined,
       subjectId: req.query.subjectId as string | undefined,
+      search: req.query.search as string | undefined,
+      q: req.query.q as string | undefined,
+      page: req.query.page as string | undefined,
+      pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
     });
     res.json(charges);
   } catch (error) {

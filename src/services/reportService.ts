@@ -14,8 +14,48 @@ import {
   isMonthValid,
 } from '../utils/date';
 import { buildPaginatedResponse, parsePagination } from '../utils/pagination';
+import { normalizeArabic } from '../utils/arabic';
 
 export { getStudentAttendanceReport };
+
+/** Build a normalized multi-token student search filter (name, number, phone). */
+function buildStudentSearchWhere(search?: string): Prisma.StudentWhereInput | null {
+  const trimmed = (search ?? '').trim();
+  if (!trimmed) return null;
+
+  const phoneDigits = trimmed.replace(/[\s\-+]/g, '');
+  if (/^\d{6,}$/.test(phoneDigits)) {
+    return {
+      OR: [
+        { studentPhone: { contains: phoneDigits } },
+        { guardianPhone: { contains: phoneDigits } },
+      ],
+    };
+  }
+
+  const normalized = normalizeArabic(trimmed);
+  const tokens = normalized.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return null;
+
+  const tokenClauses: Prisma.StudentWhereInput[] = tokens.map((token) => ({
+    OR: [
+      { normalizedName: { contains: token, mode: 'insensitive' } },
+      { fullName: { contains: token, mode: 'insensitive' } },
+    ],
+  }));
+
+  const numeric = /^\d+$/.test(trimmed) ? parseInt(trimmed, 10) : null;
+  if (numeric !== null) {
+    return {
+      OR: [
+        { studentNumber: numeric },
+        ...(tokenClauses.length === 1 ? tokenClauses : [{ AND: tokenClauses }]),
+      ],
+    };
+  }
+
+  return tokenClauses.length === 1 ? tokenClauses[0] : { AND: tokenClauses };
+}
 
 /**
  * FR-RPT-01: Student Statement
@@ -32,6 +72,8 @@ export async function getDebtorsList(
   filters: {
     subjectId?: string;
     levelId?: string;
+    search?: string;
+    q?: string;
     page?: string | number;
     pageSize?: string | number;
   } | undefined,
@@ -55,6 +97,11 @@ export async function getDebtorsList(
   };
 
   const currentMonth = getCurrentMonth();
+
+  const searchWhere = buildStudentSearchWhere(filters?.search ?? filters?.q);
+  if (searchWhere) {
+    whereStudent.AND = [searchWhere];
+  }
 
   // If level or subject filter provided, resolve students enrolled in that
   // level/subject for the current month.
@@ -665,7 +712,22 @@ export async function getMonthlyFinancialSummary(month: string) {
  * Payments recorded on a specific date (based on entryTimestamp, D2).
  * Admin and Assistant see the same daily collection totals and entries.
  */
-export async function getDailyCollections(date: string) {
+export async function getDailyCollections(
+  date: string,
+  options: {
+    search?: string;
+    q?: string;
+    page?: string | number;
+    pageSize?: string | number;
+  } = {}
+) {
+  if (!isDateValid(date)) {
+    throw new AppError(400, 'INVALID_DATE', 'Invalid date format (YYYY-MM-DD)');
+  }
+  const { page, pageSize } = parsePagination({
+    page: options.page,
+    pageSize: options.pageSize,
+  });
   const { start: startOfDay, end: endOfDay } = getCairoDayBounds(date);
 
   const where: Prisma.PaymentWhereInput = {
@@ -676,50 +738,169 @@ export async function getDailyCollections(date: string) {
     },
   };
 
-  const payments = await prisma.payment.findMany({
-    where,
-    include: {
-      student: {
-        select: {
-          id: true,
-          studentNumber: true,
-          fullName: true,
-          deletedAt: true,
-        },
-      },
-      charge: {
-        include: {
-          level: { select: { id: true, name: true } },
-          subject: { select: { id: true, name: true } },
-        },
-      },
-      recordedBy: {
-        select: {
-          id: true,
-          name: true,
-          username: true,
-        },
-      },
-    },
-    orderBy: { entryTimestamp: 'asc' },
-  });
+  const searchWhere = buildStudentSearchWhere(options.search ?? options.q);
+  if (searchWhere) {
+    where.student = { is: searchWhere };
+  }
 
-  const totalAmount = payments.reduce(
-    (sum, p) => sum.add(p.amount),
-    new Prisma.Decimal(0)
-  );
+  const [total, totalAmountAgg, payments] = await Promise.all([
+    prisma.payment.count({ where }),
+    prisma.payment.aggregate({ where, _sum: { amount: true } }),
+    prisma.payment.findMany({
+      where,
+      include: {
+        student: {
+          select: {
+            id: true,
+            studentNumber: true,
+            fullName: true,
+            deletedAt: true,
+          },
+        },
+        charge: {
+          include: {
+            level: { select: { id: true, name: true } },
+            subject: { select: { id: true, name: true } },
+          },
+        },
+        recordedBy: {
+          select: {
+            id: true,
+            name: true,
+            username: true,
+          },
+        },
+      },
+      orderBy: { entryTimestamp: 'asc' },
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
+  ]);
+
+  const totalAmount = totalAmountAgg._sum.amount ?? new Prisma.Decimal(0);
 
   return {
+    ...buildPaginatedResponse(payments, total, { page, pageSize }),
     date,
     totalAmount: totalAmount.toString(),
-    paymentsCount: payments.length,
+    paymentsCount: total,
     payments,
   };
 }
 
 /**
- * FR-RPT-06: Unconfirmed Billing List
+ * Dedicated Waived Charges Report.
+ * Scoped by level, subject, billed month, and student search, with pagination.
  */
-export async function getUnconfirmedReport(month: string) {
-  return getUnconfirmedBillingList(month);
+export async function getWaivedChargesReport(
+  filters: {
+    levelId?: string;
+    subjectId?: string;
+    month?: string;
+    billedMonth?: string;
+    search?: string;
+    q?: string;
+    page?: string | number;
+    pageSize?: string | number;
+  } = {}
+) {
+  const month = filters.billedMonth ?? filters.month;
+  if (month && !isMonthValid(month)) {
+    throw new AppError(400, 'INVALID_MONTH', 'Invalid month format (YYYY-MM)');
+  }
+  const { page, pageSize } = parsePagination({
+    page: filters.page,
+    pageSize: filters.pageSize,
+  });
+
+  const where: Prisma.ChargeWhereInput = {
+    status: ChargeStatus.WAIVED,
+  };
+  if (filters.levelId) where.levelId = filters.levelId;
+  if (filters.subjectId) where.subjectId = filters.subjectId;
+  if (month) where.billedMonth = month;
+
+  const searchWhere = buildStudentSearchWhere(filters.search ?? filters.q);
+  if (searchWhere) {
+    where.student = { is: searchWhere };
+  }
+
+  const [total, totalWaivedAgg, charges] = await Promise.all([
+    prisma.charge.count({ where }),
+    prisma.charge.aggregate({ where, _sum: { amount: true } }),
+    prisma.charge.findMany({
+      where,
+      include: {
+        student: {
+          select: {
+            id: true,
+            studentNumber: true,
+            fullName: true,
+            deletedAt: true,
+            guardianPhone: true,
+            studentPhone: true,
+          },
+        },
+        level: { select: { id: true, name: true } },
+        subject: { select: { id: true, name: true } },
+        attendance: {
+          include: {
+            lesson: {
+              select: { id: true, date: true },
+            },
+          },
+        },
+      },
+      orderBy: [{ waivedAt: 'desc' }, { createdAt: 'desc' }],
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
+  ]);
+
+  const data = charges.map((charge) => ({
+    id: charge.id,
+    studentId: charge.studentId,
+    studentNumber: charge.student.studentNumber,
+    studentName: charge.student.fullName,
+    studentDeletedAt: charge.student.deletedAt,
+    guardianPhone: charge.student.guardianPhone,
+    studentPhone: charge.student.studentPhone,
+    levelId: charge.levelId,
+    levelName: charge.level?.name ?? null,
+    subjectId: charge.subjectId,
+    subjectName: charge.subject?.name ?? null,
+    billedMonth: charge.billedMonth,
+    type: charge.type,
+    amount: charge.amount.toString(),
+    status: charge.status,
+    source: charge.source,
+    waivedAt: charge.waivedAt,
+    lessonDate: charge.attendance?.lesson?.date ?? null,
+    attendanceId: charge.attendanceId,
+  }));
+
+  return {
+    ...buildPaginatedResponse(data, total, { page, pageSize }),
+    month: month ?? null,
+    levelId: filters.levelId ?? null,
+    subjectId: filters.subjectId ?? null,
+    totalWaivedAmount: (totalWaivedAgg._sum.amount ?? new Prisma.Decimal(0)).toString(),
+    waivedCount: total,
+    charges: data,
+  };
+}
+
+/**
+ * FR-RPT-06: Unconfirmed Billing List (paginated + searchable)
+ */
+export async function getUnconfirmedReport(
+  month: string,
+  options: {
+    search?: string;
+    q?: string;
+    page?: string | number;
+    pageSize?: string | number;
+  } = {}
+) {
+  return getUnconfirmedBillingList(month, options);
 }

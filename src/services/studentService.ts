@@ -32,6 +32,8 @@ interface RegisterStudentData {
   guardianPhone?: string;
   school?: string;
   notes?: string;
+  ignoreDuplicates?: boolean;
+  idempotencyKey?: string;
 }
 
 interface UpdateStudentData {
@@ -99,7 +101,47 @@ async function assertLevelExists(levelId: string) {
 // registerStudent
 // ---------------------------------------------------------------------------
 
-export async function registerStudent(data: RegisterStudentData, _userId: string) {
+type RegisterStudentResult = {
+  student: Awaited<ReturnType<typeof prisma.student.create>>;
+  enrollments: Awaited<ReturnType<typeof prisma.studentSubjectEnrollment.findMany>>;
+  warnings: string[];
+};
+
+// In-process concurrency / idempotency guards. A completed request with an
+// explicit idempotency key is replayed for a short window; concurrent requests
+// with the same key or identical payload share the same promise so double-taps
+// cannot create duplicate student records. The UI also sends a synchronous
+// submit lock, while duplicate-name checking blocks accidental repeats.
+const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
+const idempotencyCache = new Map<
+  string,
+  { fingerprint: string; result: RegisterStudentResult; expiresAt: number }
+>();
+const inFlightByKey = new Map<
+  string,
+  { fingerprint: string; promise: Promise<RegisterStudentResult> }
+>();
+const inFlightByFingerprint = new Map<string, Promise<RegisterStudentResult>>();
+
+function buildRegistrationFingerprint(data: RegisterStudentData): string {
+  return JSON.stringify({
+    fullName: normalizeArabic(data.fullName).replace(/\s+/g, ' ').trim(),
+    enrollmentDate: data.enrollmentDate,
+    levelId: data.levelId,
+    subjectIds: resolveSubjectIds(data).slice().sort(),
+    studentPhone: (data.studentPhone ?? '').trim(),
+    guardianName: (data.guardianName ?? '').trim(),
+    guardianPhone: (data.guardianPhone ?? '').trim(),
+    school: (data.school ?? '').trim(),
+    notes: (data.notes ?? '').trim(),
+    ignoreDuplicates: !!data.ignoreDuplicates,
+  });
+}
+
+async function registerStudentCore(
+  data: RegisterStudentData,
+  _userId: string
+): Promise<RegisterStudentResult> {
   const level = await assertLevelExists(data.levelId);
 
   const subjectIds = resolveSubjectIds(data);
@@ -112,8 +154,17 @@ export async function registerStudent(data: RegisterStudentData, _userId: string
     await assertSubjectOffered(level.id, subjectId);
   }
 
-  // FR-STU-05: Duplicate warning (non-blocking)
+  // FR-STU-05: Duplicate warning. Duplicate names require an explicit
+  // confirmation (ignoreDuplicates=true) before a second record is created.
   const duplicates = await checkDuplicatesByName(data.fullName);
+  if (duplicates.length > 0 && !data.ignoreDuplicates) {
+    throw new AppError(
+      409,
+      'DUPLICATE_STUDENT',
+      'يوجد طالب مسجل بنفس الاسم. يرجى تأكيد المتابعة إذا كان الطالب مختلفاً.',
+      { duplicates }
+    );
+  }
 
   // FR-STU-02: Phone warning
   const missingPhone = !data.studentPhone && !data.guardianPhone;
@@ -182,6 +233,78 @@ export async function registerStudent(data: RegisterStudentData, _userId: string
   }
 
   return { student, enrollments, warnings };
+}
+
+export async function registerStudent(
+  data: RegisterStudentData,
+  _userId: string
+): Promise<RegisterStudentResult> {
+  const key = data.idempotencyKey?.trim();
+  const fingerprint = buildRegistrationFingerprint(data);
+  const now = Date.now();
+
+  // Prune expired idempotency entries opportunistically.
+  for (const [cachedKey, entry] of idempotencyCache) {
+    if (entry.expiresAt <= now) idempotencyCache.delete(cachedKey);
+  }
+
+  if (key) {
+    const cached = idempotencyCache.get(key);
+    if (cached) {
+      if (cached.fingerprint !== fingerprint) {
+        throw new AppError(
+          409,
+          'IDEMPOTENCY_KEY_CONFLICT',
+          'تم استخدام مفتاح منع التكرار هذا بطلب مختلف'
+        );
+      }
+      return cached.result;
+    }
+
+    const keyFlight = inFlightByKey.get(key);
+    if (keyFlight) {
+      if (keyFlight.fingerprint !== fingerprint) {
+        throw new AppError(
+          409,
+          'IDEMPOTENCY_KEY_CONFLICT',
+          'تم استخدام مفتاح منع التكرار هذا بطلب مختلف'
+        );
+      }
+      return keyFlight.promise;
+    }
+  }
+
+  // Concurrent identical requests without a key still share one execution.
+  const existingFlight = inFlightByFingerprint.get(fingerprint);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const promise = registerStudentCore(data, _userId)
+    .then((result) => {
+      if (key) {
+        idempotencyCache.set(key, {
+          fingerprint,
+          result,
+          expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,
+        });
+      }
+      return result;
+    })
+    .finally(() => {
+      if (inFlightByFingerprint.get(fingerprint) === promise) {
+        inFlightByFingerprint.delete(fingerprint);
+      }
+      if (key && inFlightByKey.get(key)?.promise === promise) {
+        inFlightByKey.delete(key);
+      }
+    });
+
+  inFlightByFingerprint.set(fingerprint, promise);
+  if (key) {
+    inFlightByKey.set(key, { fingerprint, promise });
+  }
+  return promise;
 }
 
 // ---------------------------------------------------------------------------
@@ -279,11 +402,19 @@ export async function searchStudents(query: SearchStudentsQuery) {
           { guardianPhone: { contains: phoneDigits } },
         ];
       } else {
-        const normalized = normalizeArabic(trimmed);
-        where.OR = [
-          { normalizedName: { contains: normalized, mode: 'insensitive' } },
-          { fullName: { contains: trimmed, mode: 'insensitive' } },
-        ];
+        // Flexible multi-token match: every query word may appear anywhere in
+        // the normalized multi-part student name (order independent).
+        const normalizedTokens = normalizeArabic(trimmed)
+          .split(/\s+/)
+          .filter(Boolean);
+        if (normalizedTokens.length > 0) {
+          where.AND = normalizedTokens.map((token) => ({
+            OR: [
+              { normalizedName: { contains: token, mode: 'insensitive' } },
+              { fullName: { contains: token, mode: 'insensitive' } },
+            ],
+          }));
+        }
       }
     }
   }

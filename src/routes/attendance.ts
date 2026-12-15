@@ -37,7 +37,13 @@ router.get('/lesson', async (req, res, next) => {
         'levelId, subjectId and date query parameters are required'
       );
     }
-    const result = await attendanceService.getLessonAttendance(levelId, subjectId, date);
+    const result = await attendanceService.getLessonAttendance(levelId, subjectId, date, {
+      page: req.query.page as string | undefined,
+      pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
+      recordedPage: req.query.recordedPage as string | undefined,
+      absentPage: req.query.absentPage as string | undefined,
+      q: (req.query.q || req.query.search) as string | undefined,
+    });
     res.json(result);
   } catch (error) {
     next(error);

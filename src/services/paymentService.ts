@@ -12,6 +12,8 @@ import {
 } from '../utils/date';
 import { getEffectiveFee } from './feeService';
 import { ChargeStatus, Prisma } from '@prisma/client';
+import { buildPaginatedResponse, parsePagination } from '../utils/pagination';
+import { normalizeArabic } from '../utils/arabic';
 import {
   assertStudentEnrolledInSubject,
   assertSubjectOffered,
@@ -241,7 +243,7 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
       throw new AppError(
         400,
         'MONTH_LOCKED_PER_LESSON',
-        `طريقة المحاسبة لهذه المادة مسجلة ومقفلة بنظام (الحصة الواحدة) لشهر (${month}). لا يمكن تسجيل اشتراك شهري لنفس الشهر، ويمكن للمدير فقط إعادة ضبط طريقة الدفع للشهر من صفحة ملف الطالب إذا لزم الأمر.`
+        `طريقة المحاسبة لهذه المادة مسجلة ومقفلة بنظام (الحصة الواحدة) لشهر (${month}). لا يمكن تسجيل اشتراك شهري لنفس الشهر، ويمكن للمدير تغيير طريقة المحاسبة للشهر من صفحة ملف الطالب.`
       );
     }
 
@@ -260,7 +262,7 @@ export async function createSubscriptionPayment(input: CreateSubscriptionPayment
       throw new AppError(
         400,
         'MONTH_LOCKED_PER_LESSON',
-        `طريقة المحاسبة لهذه المادة مسجلة ومقفلة بنظام (الحصة الواحدة) لشهر (${month}) لوجود رسوم حصص مسجلة. لا يمكن تسجيل اشتراك شهري لنفس الشهر، ويمكن للمدير فقط إعادة ضبط طريقة الدفع للشهر من صفحة ملف الطالب إذا لزم الأمر.`
+        `طريقة المحاسبة لهذه المادة مسجلة ومقفلة بنظام (الحصة الواحدة) لشهر (${month}) لوجود رسوم حصص مسجلة. لا يمكن تسجيل اشتراك شهري لنفس الشهر، ويمكن للمدير تغيير طريقة المحاسبة للشهر من صفحة ملف الطالب.`
       );
     }
 
@@ -435,42 +437,85 @@ export async function voidPaymentGroup(paymentGroupId: string) {
 }
 
 /**
- * List payment groups for a student or with filters
+ * List payment groups for a student or with filters (paginated + searchable)
  */
-export async function listPaymentGroups(studentId?: string, subjectId?: string) {
-  return prisma.paymentGroup.findMany({
-    where: {
-      ...(studentId ? { studentId } : {}),
-      ...(subjectId ? { subjectId } : {}),
-    },
-    include: {
-      student: {
-        select: {
-          id: true,
-          studentNumber: true,
-          fullName: true,
-          deletedAt: true,
+export async function listPaymentGroups(
+  studentId?: string,
+  subjectId?: string,
+  options: {
+    search?: string;
+    q?: string;
+    page?: string | number;
+    pageSize?: string | number;
+  } = {}
+) {
+  const { page, pageSize } = parsePagination({
+    page: options.page,
+    pageSize: options.pageSize,
+  });
+  const where: Prisma.PaymentGroupWhereInput = {
+    ...(studentId ? { studentId } : {}),
+    ...(subjectId ? { subjectId } : {}),
+  };
+
+  const search = (options.search ?? options.q ?? '').trim();
+  if (search) {
+    const numeric = /^\d+$/.test(search) ? parseInt(search, 10) : null;
+    const tokens = normalizeArabic(search).split(/\s+/).filter(Boolean);
+    const studentClauses: Prisma.StudentWhereInput[] = [
+      ...(numeric !== null ? [{ studentNumber: numeric }] : []),
+      ...tokens.map((token) => ({
+        OR: [
+          { normalizedName: { contains: token, mode: 'insensitive' as const } },
+          { fullName: { contains: token, mode: 'insensitive' as const } },
+        ],
+      })),
+    ];
+    if (studentClauses.length > 0) {
+      where.student = { is: studentClauses.length === 1 ? studentClauses[0] : { AND: studentClauses } };
+    }
+  }
+
+  const [total, groups] = await Promise.all([
+    prisma.paymentGroup.count({ where }),
+    prisma.paymentGroup.findMany({
+      where,
+      include: {
+        student: {
+          select: {
+            id: true,
+            studentNumber: true,
+            fullName: true,
+            deletedAt: true,
+          },
         },
-      },
-      subject: {
-        select: { id: true, name: true },
-      },
-      recordedBy: {
-        select: { id: true, name: true, username: true },
-      },
-      payments: {
-        include: {
-          charge: {
-            include: {
-              level: { select: { id: true, name: true } },
-              subject: { select: { id: true, name: true } },
+        subject: {
+          select: { id: true, name: true },
+        },
+        recordedBy: {
+          select: { id: true, name: true, username: true },
+        },
+        payments: {
+          include: {
+            charge: {
+              include: {
+                level: { select: { id: true, name: true } },
+                subject: { select: { id: true, name: true } },
+              },
             },
           },
         },
       },
-    },
-    orderBy: { entryTimestamp: 'desc' },
-  });
+      orderBy: { entryTimestamp: 'desc' },
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
+  ]);
+
+  return {
+    ...buildPaginatedResponse(groups, total, { page, pageSize }),
+    paymentGroups: groups,
+  };
 }
 
 export async function getPaymentGroupById(id: string) {
