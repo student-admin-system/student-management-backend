@@ -1,4 +1,5 @@
 import prisma from '../prisma';
+import { getTenantId } from '../prisma';
 import { AppError } from '../middleware/errorHandler';
 
 // ---------------------------------------------------------------------------
@@ -56,7 +57,7 @@ export async function getSubject(id: string) {
 }
 
 export async function createSubject(data: { name: string }) {
-  const existing = await prisma.subject.findUnique({ where: { name: data.name } });
+  const existing = await prisma.subject.findFirst({ where: { name: data.name } });
   if (existing) throw new AppError(409, 'SUBJECT_EXISTS', 'A subject with this name already exists');
 
   return prisma.subject.create({ data: { name: data.name } });
@@ -91,7 +92,7 @@ export async function updateSubject(id: string, data: { name?: string; isActive?
   }
 
   if (data.name && data.name !== subject.name) {
-    const existing = await prisma.subject.findUnique({ where: { name: data.name } });
+    const existing = await prisma.subject.findFirst({ where: { name: data.name } });
     if (existing) throw new AppError(409, 'SUBJECT_EXISTS', 'A subject with this name already exists');
   }
 
@@ -219,8 +220,9 @@ export async function createLevel(data: {
   if (inactive) throw new AppError(400, 'SUBJECT_INACTIVE', 'Subject is not active');
 
   return prisma.$transaction(async (tx) => {
+    const tenantId = getTenantId();
     const level = await tx.level.upsert({
-      where: { name: data.name },
+      where: { tenantId_name: { tenantId: tenantId!, name: data.name } },
       update: {},
       create: { name: data.name },
     });
@@ -271,7 +273,7 @@ export async function updateLevel(id: string, data: { name?: string; isActive?: 
   }
 
   if (data.name && data.name !== level.name) {
-    const existing = await prisma.level.findUnique({ where: { name: data.name } });
+    const existing = await prisma.level.findFirst({ where: { name: data.name } });
     if (existing) throw new AppError(409, 'LEVEL_EXISTS', 'A level with this name already exists');
   }
 

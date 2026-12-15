@@ -31,7 +31,7 @@ describe('Security, Authentication, and RBAC Audit Test Suite', () => {
     });
 
     adminToken = jwt.sign(
-      { id: admin.id, userId: admin.id, role: admin.role, username: admin.username },
+      { id: admin.id, userId: admin.id, role: admin.role, username: admin.username, tenantId: admin.tenantId },
       config.jwt.secret,
       { expiresIn: '1h' }
     );
@@ -52,7 +52,7 @@ describe('Security, Authentication, and RBAC Audit Test Suite', () => {
     testAssistantId = assistant.id;
 
     assistantToken = jwt.sign(
-      { id: assistant.id, userId: assistant.id, role: assistant.role, username: assistant.username },
+      { id: assistant.id, userId: assistant.id, role: assistant.role, username: assistant.username, tenantId: assistant.tenantId },
       config.jwt.secret,
       { expiresIn: '1h' }
     );
@@ -72,7 +72,7 @@ describe('Security, Authentication, and RBAC Audit Test Suite', () => {
     disabledAssistantId = disabled.id;
 
     disabledAssistantToken = jwt.sign(
-      { id: disabled.id, userId: disabled.id, role: disabled.role, username: disabled.username },
+      { id: disabled.id, userId: disabled.id, role: disabled.role, username: disabled.username, tenantId: disabled.tenantId },
       config.jwt.secret,
       { expiresIn: '1h' }
     );
@@ -151,6 +151,33 @@ describe('Security, Authentication, and RBAC Audit Test Suite', () => {
         .set('Authorization', 'Basic 123456');
       expect(res.status).toBe(401);
       expect(res.body.error?.code).toBe('UNAUTHORIZED');
+    });
+
+    it('rejects a valid token whose tenant claim does not match the database user', async () => {
+      const payload = jwt.verify(adminToken, config.jwt.secret) as { id: string; username: string };
+      const mismatchedToken = jwt.sign(
+        { id: payload.id, username: payload.username, tenantId: 'another-tenant' },
+        config.jwt.secret,
+        { expiresIn: '1h' }
+      );
+      const response = await request(app)
+        .get('/api/auth/me')
+        .set('Authorization', `Bearer ${mismatchedToken}`);
+      expect(response.status).toBe(401);
+      expect(response.body.error?.code).toBe('UNAUTHORIZED');
+    });
+
+    it('rejects sessions immediately while their tenant is inactive', async () => {
+      const tenantId = 'default-islam-rashad';
+      await prisma.tenant.update({ where: { id: tenantId }, data: { isActive: false } });
+      try {
+        const response = await request(app)
+          .get('/api/auth/me')
+          .set('Authorization', `Bearer ${adminToken}`);
+        expect(response.status).toBe(401);
+      } finally {
+        await prisma.tenant.update({ where: { id: tenantId }, data: { isActive: true } });
+      }
     });
   });
 

@@ -1,5 +1,6 @@
 import bcrypt from 'bcryptjs';
 import prisma from '../prisma';
+import { getTenantId, tenantContext } from '../prisma';
 import { AppError } from '../middleware/errorHandler';
 import { Role } from '@prisma/client';
 
@@ -21,8 +22,10 @@ export async function listUsers() {
 }
 
 export async function createUser(data: { username: string; password: string; name: string }) {
+  const tenantId = getTenantId();
+  if (!tenantId) throw new AppError(400, 'TENANT_CONTEXT_REQUIRED', 'Tenant context is required');
   // Check for duplicate username
-  const existing = await prisma.user.findUnique({ where: { username: data.username } });
+  const existing = await tenantContext.run(null, () => prisma.user.findUnique({ where: { username: data.username } }));
   if (existing) {
     throw new AppError(409, 'USERNAME_EXISTS', 'Username already exists');
   }
@@ -35,6 +38,7 @@ export async function createUser(data: { username: string; password: string; nam
       passwordHash,
       name: data.name,
       role: Role.ASSISTANT,
+      tenantId,
     },
     select: userSelectWithoutPassword,
   });
@@ -70,8 +74,8 @@ export async function updateUser(
   if (data.name && user.role === Role.ADMIN) {
     const trimmed = data.name.trim();
     await prisma.setting.upsert({
-      where: { key: 'businessName' },
-      create: { key: 'businessName', value: trimmed },
+      where: { tenantId_key: { tenantId: getTenantId()!, key: 'businessName' } },
+      create: { tenantId: getTenantId()!, key: 'businessName', value: trimmed },
       update: { value: trimmed },
     });
   }

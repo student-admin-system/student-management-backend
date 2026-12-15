@@ -18,6 +18,7 @@ import dashboardRoutes from './routes/dashboard';
 import settingRoutes from './routes/settings';
 import examRoutes from './routes/exams';
 import parentInquiryRoutes from './routes/parentInquiry';
+import tenantRoutes from './routes/tenants';
 
 const app = express();
 
@@ -103,6 +104,7 @@ app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/settings', settingRoutes);
 app.use('/api/exams', examRoutes);
 app.use('/api/parent-inquiry', parentInquiryRoutes);
+app.use('/api/tenants', tenantRoutes);
 
 // 404 Catch-All handler for unmatched routes
 app.use((_req, _res, next) => {

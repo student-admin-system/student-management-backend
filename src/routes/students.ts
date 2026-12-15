@@ -85,6 +85,7 @@ router.post('/', validateBody(registerStudentSchema), async (req, res, next) => 
     const result = await studentService.registerStudent(
       {
         ...req.body,
+        tenantId: authReq.user!.tenantId,
         idempotencyKey: req.body.idempotencyKey || headerKey,
       },
       authReq.user!.id

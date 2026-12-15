@@ -4,6 +4,7 @@ import { config } from '../config';
 import prisma from '../prisma';
 import { AuthenticatedRequest, AuthenticatedUser } from '../types';
 import { AppError } from './errorHandler';
+import { tenantContext } from '../prisma';
 
 // ---------- Login Rate Limiter ----------
 interface RateLimitEntry {
@@ -74,6 +75,7 @@ export function authenticate(
       username?: string;
       name?: string;
       role?: 'ADMIN' | 'ASSISTANT';
+      tenantId?: string;
     };
 
     const targetId = payload.id || payload.userId;
@@ -85,17 +87,20 @@ export function authenticate(
     prisma.user
       .findUnique({ where: { id: targetId } })
       .then((user) => {
-        if (!user || !user.isActive) {
+        if (!user || !user.isActive || !user.tenantId || payload.tenantId !== user.tenantId) {
           return next(new AppError(401, 'UNAUTHORIZED', 'User not found or inactive'));
         }
-
-        req.user = {
-          id: user.id,
-          username: user.username,
-          name: user.name,
-          role: user.role as 'ADMIN' | 'ASSISTANT',
-        };
-        next();
+        return prisma.tenant.findUnique({ where: { id: user.tenantId } }).then((tenant) => {
+          if (!tenant?.isActive) return next(new AppError(401, 'UNAUTHORIZED', 'Tenant inactive'));
+          req.user = {
+            id: user.id,
+            username: user.username,
+            name: user.name,
+            role: user.role as 'ADMIN' | 'ASSISTANT',
+            tenantId: user.tenantId,
+          };
+          tenantContext.run(user.tenantId, () => next());
+        });
       })
       .catch(next);
   } catch (err: any) {

@@ -39,46 +39,85 @@ enum ChargeSource {
   MONTHLY_CONFIRMATION
 }
 
-model User {
-  id           String       @id @default(uuid())
-  username     String       @unique
-  passwordHash String
-  name         String
-  role         Role
-  isActive     Boolean      @default(true)
-  createdAt    DateTime     @default(now())
-  updatedAt    DateTime     @updatedAt
-
-  attendances  Attendance[]
-  payments     Payment[]
-  paymentGroups PaymentGroup[]
-
-  @@map("users")
-}
-
-model Subject {
+model Tenant {
   id        String   @id @default(uuid())
-  name      String   @unique
+  name      String
+  slug      String   @unique
   isActive  Boolean  @default(true)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  levelSubjects  LevelSubject[]
-  enrollments    StudentSubjectEnrollment[]
-  fees           Fee[]
-  lessons        Lesson[]
-  billingStates  MonthlyBillingState[]
-  charges        Charge[]
-  paymentGroups  PaymentGroup[]
-  exams          Exam[]
+  users                     User[]
+  subjects                  Subject[]
+  levels                    Level[]
+  levelSubjects             LevelSubject[]
+  fees                      Fee[]
+  students                  Student[]
+  studentLevelHistorys      StudentLevelHistory[]
+  studentSubjectEnrollments StudentSubjectEnrollment[]
+  studentStatusHistorys     StudentStatusHistory[]
+  lessons                   Lesson[]
+  exams                     Exam[]
+  examResults               ExamResult[]
+  attendances               Attendance[]
+  monthlyBillingStates      MonthlyBillingState[]
+  charges                   Charge[]
+  paymentGroups             PaymentGroup[]
+  payments                  Payment[]
+  settings                  Setting[]
 
+  @@map("tenants")
+}
+
+model User {
+  tenantId     String   @default("default-islam-rashad")
+  tenant       Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  id           String   @id @default(uuid())
+  username     String   @unique
+  passwordHash String
+  name         String
+  role         Role
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  attendances   Attendance[]
+  payments      Payment[]
+  paymentGroups PaymentGroup[]
+
+  @@index([tenantId])
+  @@map("users")
+}
+
+model Subject {
+  tenantId  String   @default("default-islam-rashad")
+  tenant    Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  id        String   @id @default(uuid())
+  name      String
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  levelSubjects LevelSubject[]
+  enrollments   StudentSubjectEnrollment[]
+  fees          Fee[]
+  lessons       Lesson[]
+  billingStates MonthlyBillingState[]
+  charges       Charge[]
+  paymentGroups PaymentGroup[]
+  exams         Exam[]
+
+  @@unique([tenantId, name])
+  @@index([tenantId])
   @@map("subjects")
 }
 
 /// A shared stage/grade (e.g. "الصف الأول") that can offer multiple subjects.
 model Level {
+  tenantId  String   @default("default-islam-rashad")
+  tenant    Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   id        String   @id @default(uuid())
-  name      String   @unique
+  name      String
   isActive  Boolean  @default(true)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -92,11 +131,15 @@ model Level {
   exams         Exam[]
   charges       Charge[]
 
+  @@unique([tenantId, name])
+  @@index([tenantId])
   @@map("levels")
 }
 
 /// Links a level to a subject offered within that level.
 model LevelSubject {
+  tenantId  String   @default("default-islam-rashad")
+  tenant    Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   id        String   @id @default(uuid())
   levelId   String
   subjectId String
@@ -108,72 +151,82 @@ model LevelSubject {
   subject Subject @relation(fields: [subjectId], references: [id], onDelete: Restrict)
 
   @@unique([levelId, subjectId])
+  @@index([tenantId])
   @@map("level_subjects")
 }
 
 model Fee {
+  tenantId        String   @default("default-islam-rashad")
+  tenant          Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   id              String   @id @default(uuid())
   levelId         String
   subjectId       String
-  month           String   // Format: YYYY-MM
+  month           String // Format: YYYY-MM
   subscriptionFee Decimal  @db.Decimal(10, 2)
   perLessonFee    Decimal  @db.Decimal(10, 2)
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
-  level           Level    @relation(fields: [levelId], references: [id], onDelete: Restrict)
-  subject         Subject  @relation(fields: [subjectId], references: [id], onDelete: Restrict)
+  level   Level   @relation(fields: [levelId], references: [id], onDelete: Restrict)
+  subject Subject @relation(fields: [subjectId], references: [id], onDelete: Restrict)
 
   @@unique([levelId, subjectId, month])
+  @@index([tenantId])
   @@map("fees")
 }
 
 model Student {
-  id             String                 @id @default(uuid())
-  studentNumber  Int                    @unique @default(dbgenerated("nextval('student_number_seq'::regclass)"))
+  tenantId       String        @default("default-islam-rashad")
+  tenant         Tenant?       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  id             String        @id @default(uuid())
+  studentNumber  Int           @default(dbgenerated("nextval('student_number_seq'::regclass)"))
   fullName       String
-  normalizedName String                 @default("")
-  enrollmentDate String                 // Format: YYYY-MM-DD
+  normalizedName String        @default("")
+  enrollmentDate String // Format: YYYY-MM-DD
   studentPhone   String?
   guardianName   String?
   guardianPhone  String?
   school         String?
   notes          String?
-  status         StudentStatus          @default(ACTIVE)
+  status         StudentStatus @default(ACTIVE)
   deletedAt      DateTime?
   levelId        String?
-  createdAt      DateTime               @default(now())
-  updatedAt      DateTime               @updatedAt
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
 
-  level                Level?                        @relation(fields: [levelId], references: [id], onDelete: Restrict)
-  levelHistories       StudentLevelHistory[]
-  subjectEnrollments   StudentSubjectEnrollment[]
-  statusHistories      StudentStatusHistory[]
-  billingStates        MonthlyBillingState[]
-  attendances          Attendance[]
-  charges              Charge[]
-  payments             Payment[]
-  paymentGroups        PaymentGroup[]
-  examResults          ExamResult[]
+  level              Level?                     @relation(fields: [levelId], references: [id], onDelete: Restrict)
+  levelHistories     StudentLevelHistory[]
+  subjectEnrollments StudentSubjectEnrollment[]
+  statusHistories    StudentStatusHistory[]
+  billingStates      MonthlyBillingState[]
+  attendances        Attendance[]
+  charges            Charge[]
+  payments           Payment[]
+  paymentGroups      PaymentGroup[]
+  examResults        ExamResult[]
 
-  @@index([normalizedName])
-  @@index([levelId])
+  @@unique([tenantId, studentNumber])
+  @@index([tenantId, normalizedName])
+  @@index([tenantId, levelId])
   @@map("students")
 }
 
 /// Monthly record of the student's single level (stage). A student never has
 /// more than one level per month.
 model StudentLevelHistory {
+  tenantId  String   @default("default-islam-rashad")
+  tenant    Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   id        String   @id @default(uuid())
   studentId String
   levelId   String
-  month     String   // Format: YYYY-MM
+  month     String // Format: YYYY-MM
   createdAt DateTime @default(now())
 
-  student   Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  level     Level    @relation(fields: [levelId], references: [id], onDelete: Restrict)
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  level   Level   @relation(fields: [levelId], references: [id], onDelete: Restrict)
 
   @@unique([studentId, month])
+  @@index([tenantId])
   @@map("student_level_history")
 }
 
@@ -181,12 +234,14 @@ model StudentLevelHistory {
 /// `month` is the start month; `endedMonth` marks removal so historical months
 /// remain accurate. The per-subject number is stable for (level, subject).
 model StudentSubjectEnrollment {
+  tenantId             String   @default("default-islam-rashad")
+  tenant               Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   id                   String   @id @default(uuid())
   studentId            String
   levelId              String
   subjectId            String
-  month                String   // Format: YYYY-MM (start month)
-  endedMonth           String?  // Format: YYYY-MM (last covered month, null = ongoing)
+  month                String // Format: YYYY-MM (start month)
+  endedMonth           String? // Format: YYYY-MM (last covered month, null = ongoing)
   subjectStudentNumber Int
   isActive             Boolean  @default(true)
   createdAt            DateTime @default(now())
@@ -198,60 +253,73 @@ model StudentSubjectEnrollment {
 
   @@unique([studentId, subjectId, month])
   @@unique([levelId, subjectId, subjectStudentNumber])
+  @@unique([tenantId, levelId, subjectId, subjectStudentNumber])
   @@index([studentId, month])
+  @@index([tenantId])
   @@map("student_subject_enrollments")
 }
 
 model StudentStatusHistory {
+  tenantId      String        @default("default-islam-rashad")
+  tenant        Tenant?       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   id            String        @id @default(uuid())
   studentId     String
   status        StudentStatus
-  effectiveDate String        // Format: YYYY-MM-DD
+  effectiveDate String // Format: YYYY-MM-DD
   createdAt     DateTime      @default(now())
 
-  student       Student       @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
 
+  @@index([tenantId])
   @@map("student_status_history")
 }
 
 model Lesson {
-  id          String       @id @default(uuid())
+  tenantId    String    @default("default-islam-rashad")
+  tenant      Tenant?   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  id          String    @id @default(uuid())
   levelId     String
   subjectId   String
-  date        String       // Format: YYYY-MM-DD
+  date        String // Format: YYYY-MM-DD
   cancelledAt DateTime?
-  createdAt   DateTime     @default(now())
-  updatedAt   DateTime     @updatedAt
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 
   level       Level        @relation(fields: [levelId], references: [id], onDelete: Restrict)
   subject     Subject      @relation(fields: [subjectId], references: [id], onDelete: Restrict)
   attendances Attendance[]
 
   @@unique([levelId, subjectId, date]) // BR-15: At most one lesson per level+subject per date
+  @@index([tenantId])
   @@map("lessons")
 }
 
 model Exam {
+  tenantId  String   @default("default-islam-rashad")
+  tenant    Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   id        String   @id @default(uuid())
   subjectId String
   levelId   String
   title     String
-  date      String   // Format: YYYY-MM-DD in Cairo time
-  month     String   // Format: YYYY-MM, derived from date
+  date      String // Format: YYYY-MM-DD in Cairo time
+  month     String // Format: YYYY-MM, derived from date
   maxScore  Decimal  @db.Decimal(10, 2)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  subject   Subject       @relation(fields: [subjectId], references: [id], onDelete: Restrict)
-  level     Level         @relation(fields: [levelId], references: [id], onDelete: Restrict)
-  results   ExamResult[]
+  subject Subject      @relation(fields: [subjectId], references: [id], onDelete: Restrict)
+  level   Level        @relation(fields: [levelId], references: [id], onDelete: Restrict)
+  results ExamResult[]
 
   @@index([subjectId, levelId, month])
   @@index([month, date])
+  @@index([tenantId])
   @@map("exams")
 }
 
 model ExamResult {
+  tenantId  String   @default("default-islam-rashad")
+  tenant    Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   id        String   @id @default(uuid())
   examId    String
   studentId String
@@ -259,15 +327,18 @@ model ExamResult {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  exam      Exam    @relation(fields: [examId], references: [id], onDelete: Cascade)
-  student   Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  exam    Exam    @relation(fields: [examId], references: [id], onDelete: Cascade)
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
 
   @@unique([examId, studentId])
   @@index([studentId])
+  @@index([tenantId])
   @@map("exam_results")
 }
 
 model Attendance {
+  tenantId       String    @default("default-islam-rashad")
+  tenant         Tenant?   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   id             String    @id @default(uuid())
   studentId      String
   lessonId       String
@@ -278,39 +349,45 @@ model Attendance {
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
-  student        Student   @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  lesson         Lesson    @relation(fields: [lessonId], references: [id], onDelete: Restrict)
-  recordedBy     User      @relation(fields: [recordedById], references: [id], onDelete: Restrict)
-  charges        Charge[]
+  student    Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  lesson     Lesson   @relation(fields: [lessonId], references: [id], onDelete: Restrict)
+  recordedBy User     @relation(fields: [recordedById], references: [id], onDelete: Restrict)
+  charges    Charge[]
 
   @@index([studentId, lessonId])
+  @@index([tenantId])
   @@map("attendances")
 }
 
 model MonthlyBillingState {
+  tenantId    String        @default("default-islam-rashad")
+  tenant      Tenant?       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   id          String        @id @default(uuid())
   studentId   String
   subjectId   String
-  month       String        // Format: YYYY-MM
+  month       String // Format: YYYY-MM
   method      BillingMethod
   isConfirmed Boolean       @default(false)
   confirmedAt DateTime?
   createdAt   DateTime      @default(now())
   updatedAt   DateTime      @updatedAt
 
-  student     Student       @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  subject     Subject       @relation(fields: [subjectId], references: [id], onDelete: Restrict)
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  subject Subject @relation(fields: [subjectId], references: [id], onDelete: Restrict)
 
   @@unique([studentId, subjectId, month])
+  @@index([tenantId])
   @@map("monthly_billing_states")
 }
 
 model Charge {
+  tenantId     String       @default("default-islam-rashad")
+  tenant       Tenant?      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   id           String       @id @default(uuid())
   studentId    String
   levelId      String?
   subjectId    String?
-  billedMonth  String       // Format: YYYY-MM
+  billedMonth  String // Format: YYYY-MM
   type         ChargeType
   amount       Decimal      @db.Decimal(10, 2)
   source       ChargeSource
@@ -321,22 +398,25 @@ model Charge {
   createdAt    DateTime     @default(now())
   updatedAt    DateTime     @updatedAt
 
-  student      Student      @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  level        Level?       @relation(fields: [levelId], references: [id], onDelete: Restrict)
-  subject      Subject?     @relation(fields: [subjectId], references: [id], onDelete: Restrict)
-  attendance   Attendance?  @relation(fields: [attendanceId], references: [id], onDelete: SetNull)
-  payments     Payment[]
+  student    Student     @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  level      Level?      @relation(fields: [levelId], references: [id], onDelete: Restrict)
+  subject    Subject?    @relation(fields: [subjectId], references: [id], onDelete: Restrict)
+  attendance Attendance? @relation(fields: [attendanceId], references: [id], onDelete: SetNull)
+  payments   Payment[]
 
   @@index([studentId, subjectId, billedMonth])
   @@index([levelId, subjectId, billedMonth])
+  @@index([tenantId])
   @@map("charges")
 }
 
 model PaymentGroup {
+  tenantId       String    @default("default-islam-rashad")
+  tenant         Tenant?   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   id             String    @id @default(uuid())
   studentId      String
   subjectId      String?
-  receivedOn     String    // Format: YYYY-MM-DD
+  receivedOn     String // Format: YYYY-MM-DD
   entryTimestamp DateTime  @default(now())
   recordedById   String
   totalAmount    Decimal   @db.Decimal(10, 2)
@@ -345,41 +425,48 @@ model PaymentGroup {
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
-  student        Student   @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  subject        Subject?  @relation(fields: [subjectId], references: [id], onDelete: Restrict)
-  recordedBy     User      @relation(fields: [recordedById], references: [id], onDelete: Restrict)
-  payments       Payment[]
+  student    Student   @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  subject    Subject?  @relation(fields: [subjectId], references: [id], onDelete: Restrict)
+  recordedBy User      @relation(fields: [recordedById], references: [id], onDelete: Restrict)
+  payments   Payment[]
 
+  @@index([tenantId])
   @@map("payment_groups")
 }
 
 model Payment {
-  id             String       @id @default(uuid())
+  tenantId       String    @default("default-islam-rashad")
+  tenant         Tenant?   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  id             String    @id @default(uuid())
   paymentGroupId String
   studentId      String
   chargeId       String
-  amount         Decimal      @db.Decimal(10, 2)
-  receivedOn     String       // Format: YYYY-MM-DD
-  entryTimestamp DateTime     @default(now())
+  amount         Decimal   @db.Decimal(10, 2)
+  receivedOn     String // Format: YYYY-MM-DD
+  entryTimestamp DateTime  @default(now())
   recordedById   String
-  isVoided       Boolean      @default(false)
+  isVoided       Boolean   @default(false)
   voidedAt       DateTime?
-  createdAt      DateTime     @default(now())
-  updatedAt      DateTime     @updatedAt
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
 
-  paymentGroup   PaymentGroup @relation(fields: [paymentGroupId], references: [id], onDelete: Cascade)
-  student        Student      @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  charge         Charge       @relation(fields: [chargeId], references: [id], onDelete: Restrict)
-  recordedBy     User         @relation(fields: [recordedById], references: [id], onDelete: Restrict)
+  paymentGroup PaymentGroup @relation(fields: [paymentGroupId], references: [id], onDelete: Cascade)
+  student      Student      @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  charge       Charge       @relation(fields: [chargeId], references: [id], onDelete: Restrict)
+  recordedBy   User         @relation(fields: [recordedById], references: [id], onDelete: Restrict)
 
   @@index([chargeId])
+  @@index([tenantId])
   @@map("payments")
 }
 
 model Setting {
-  key       String   @id
+  tenantId  String   @default("default-islam-rashad")
+  tenant    Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  key       String
   value     String
   updatedAt DateTime @updatedAt
 
+  @@id([tenantId, key])
   @@map("settings")
 }

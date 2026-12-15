@@ -39,7 +39,7 @@ describe('Phase 1 Stage 2 backend enhancements', () => {
     });
     adminId = admin.id;
     adminToken = jwt.sign(
-      { id: admin.id, userId: admin.id, username: admin.username, role: admin.role },
+      { id: admin.id, userId: admin.id, username: admin.username, role: admin.role, tenantId: admin.tenantId },
       config.jwt.secret,
       { expiresIn: '1h' }
     );

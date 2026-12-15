@@ -29,7 +29,7 @@ export async function login(rawUsername: string, password: string) {
   }
 
   const token = jwt.sign(
-    { id: user.id, userId: user.id, role: user.role, username: user.username },
+    { id: user.id, userId: user.id, role: user.role, username: user.username, tenantId: user.tenantId },
     config.jwt.secret,
     { expiresIn: config.jwt.expiresIn as any }
   );

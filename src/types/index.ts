@@ -5,6 +5,7 @@ export interface AuthenticatedUser {
   username: string;
   name: string;
   role: 'ADMIN' | 'ASSISTANT';
+  tenantId: string;
 }
 
 export interface AuthenticatedRequest extends Request {

@@ -1,5 +1,6 @@
 import { ChargeStatus, Prisma } from '@prisma/client';
 import prisma from '../prisma';
+import { tenantContext } from '../prisma';
 import { AppError } from '../middleware/errorHandler';
 import { getCurrentMonth, getCairoToday, isMonthValid } from '../utils/date';
 import { getStudentExamResults } from './examService';
@@ -34,7 +35,7 @@ function statusAtDate(
   return status;
 }
 
-export async function getParentInquiry(phone: string, requestedMonth?: string) {
+export async function getParentInquiry(phone: string, requestedMonth?: string, tenantId?: string) {
   const normalizedPhone = normalizePhone(phone);
   if (normalizedPhone.length < 7 || normalizedPhone.length > 15) {
     throw new AppError(400, 'INVALID_PHONE', 'يرجى إدخال رقم هاتف صحيح من 7 إلى 15 رقماً');
@@ -42,11 +43,14 @@ export async function getParentInquiry(phone: string, requestedMonth?: string) {
 
   const month = requestedMonth || getCurrentMonth();
   assertMonth(month);
+  if (!tenantId) throw new AppError(404, 'TENANT_NOT_FOUND', 'Not found');
+  return tenantContext.run(tenantId, async () => {
 
   const matchedIds = await prisma.$queryRaw<Array<{ id: string }>>`
     SELECT "id"
     FROM "students"
     WHERE "deletedAt" IS NULL
+      AND "tenantId" = ${tenantId}
       AND (
         regexp_replace(
           translate(translate(COALESCE("studentPhone", ''), '٠١٢٣٤٥٦٧٨٩', '0123456789'), '۰۱۲۳۴۵۶۷۸۹', '0123456789'),
@@ -222,4 +226,5 @@ export async function getParentInquiry(phone: string, requestedMonth?: string) {
   }));
 
   return { month, students: results };
+  });
 }

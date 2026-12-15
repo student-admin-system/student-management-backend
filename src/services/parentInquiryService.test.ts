@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import app from '../app';
 import prisma from '../prisma';
+import { tenantContext } from '../prisma';
 import { getCairoToday, getCurrentMonth, getPreviousMonth } from '../utils/date';
 import { getParentInquiry, normalizePhone } from './parentInquiryService';
 
@@ -13,6 +14,8 @@ describe('Parent inquiry by phone', () => {
   let userId = '';
   let examId = '';
   let lessonId = '';
+  let otherTenantId = '';
+  let otherTenantSlug = '';
   const phone = '+20 (10) 1234-5678';
 
   beforeAll(async () => {
@@ -128,9 +131,24 @@ describe('Parent inquiry by phone', () => {
       },
     });
     examId = exam.id;
+
+    await tenantContext.run(null, async () => {
+      const otherTenant = await prisma.tenant.create({ data: { name: `Other Tenant ${suffix}`, slug: `other-${suffix.toLowerCase().replace(/[^a-z0-9-]/g, '-')}` } });
+      otherTenantId = otherTenant.id;
+      otherTenantSlug = otherTenant.slug;
+      await prisma.student.create({
+        data: {
+          tenantId: otherTenant.id,
+          fullName: `Other Tenant Student ${suffix}`,
+          enrollmentDate: '2020-01-01',
+          guardianPhone: phone,
+        },
+      });
+    });
   });
 
   afterAll(async () => {
+    if (otherTenantId) await prisma.tenant.delete({ where: { id: otherTenantId } });
     if (examId) await prisma.exam.deleteMany({ where: { id: examId } });
     if (lessonId) await prisma.lesson.deleteMany({ where: { id: lessonId } });
     if (studentId) {
@@ -157,14 +175,14 @@ describe('Parent inquiry by phone', () => {
       statusCode: 400,
       message: 'يرجى إدخال رقم هاتف صحيح من 7 إلى 15 رقماً',
     });
-    await expect(getParentInquiry('0000000')).rejects.toMatchObject({
+    await expect(getParentInquiry('0000000', getCurrentMonth(), 'default-islam-rashad')).rejects.toMatchObject({
       statusCode: 404,
       message: 'لم نعثر على بيانات مرتبطة برقم الهاتف المدخل',
     });
   });
 
   it('returns monthly enrollment, attendance, billing, and absent exam details', async () => {
-    const result = await getParentInquiry('+٢٠ (١٠) ١٢٣٤-٥٦٧٨', getCurrentMonth());
+    const result = await getParentInquiry('+٢٠ (١٠) ١٢٣٤-٥٦٧٨', getCurrentMonth(), 'default-islam-rashad');
 
     expect(result.students).toHaveLength(1);
     expect(result.students[0]).toMatchObject({
@@ -190,9 +208,9 @@ describe('Parent inquiry by phone', () => {
     });
   });
 
-  it('allows the parent inquiry endpoint without an authentication token', async () => {
+  it('scopes the public parent inquiry route to its tenant slug', async () => {
     const response = await request(app)
-      .post('/api/parent-inquiry')
+      .post('/api/parent-inquiry/islam-rashad')
       .send({ phone, month: getCurrentMonth() });
 
     expect(response.status).toBe(200);
@@ -204,5 +222,11 @@ describe('Parent inquiry by phone', () => {
         { month: getCurrentMonth(), amount: '250' },
       ],
     });
+    await request(app).post('/api/parent-inquiry').send({ phone, month: getCurrentMonth() }).expect(404);
+    await request(app).post('/api/parent-inquiry/unknown-tenant').send({ phone }).expect(404);
+    const legacy = await request(app).get('/api/parent-inquiry/legacy-target');
+    expect(legacy.body).toMatchObject({ hasSingleTenant: false, slug: null });
+    await prisma.tenant.update({ where: { id: otherTenantId }, data: { isActive: false } });
+    await request(app).get(`/api/parent-inquiry/${otherTenantSlug}`).expect(404);
   });
 });

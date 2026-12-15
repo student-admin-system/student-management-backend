@@ -43,7 +43,7 @@ describe('Daily attendance report filtering and pagination', () => {
     userId = user.id;
 
     authToken = jwt.sign(
-      { id: user.id, username: user.username, name: user.name, role: user.role },
+      { id: user.id, username: user.username, name: user.name, role: user.role, tenantId: user.tenantId },
       config.jwt.secret,
       { expiresIn: '1h' }
     );

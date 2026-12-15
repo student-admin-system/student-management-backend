@@ -23,7 +23,7 @@ Express 5 + TypeScript + Prisma + PostgreSQL REST API for **طلّابي (Tollab
 
 ## Core Models & Relations (`prisma/schema.prisma`)
 
-- `User` (`role`: `ADMIN` | `ASSISTANT`, `isActive`) — records `Attendance`, `Payment`, and `PaymentGroup`.
+- `Tenant` (`name`, immutable unique `slug`, `isActive`) owns all tenant data. Each tenant-owned row has `tenantId`; auth validates the JWT tenant claim against the DB user and active tenant, then Prisma query middleware scopes every model operation. Raw SQL must include an explicit tenant filter. `User` (`role`: `ADMIN` | `ASSISTANT`, `isActive`, global unique username) belongs to one tenant; an Admin manages only that tenant's assistants.
 - `Subject` is independent of `Level`; `LevelSubject` (unique `[levelId, subjectId]`) defines the subjects offered within each level. `Subject` also owns exams.
 - `Level` is the student's single stage/grade and has many subject offerings, subject enrollments, fees (unique `[levelId, subjectId, month]`), lessons (unique `[levelId, subjectId, date]`, optional `cancelledAt` soft-cancels empty sessions), and exams.
 - `Student` (`studentNumber` sequence, `normalizedName`, `enrollmentDate` `YYYY-MM-DD`, `status` `ACTIVE` | `INACTIVE`, `deletedAt` soft delete) →
@@ -36,14 +36,15 @@ Express 5 + TypeScript + Prisma + PostgreSQL REST API for **طلّابي (Tollab
   - `PaymentGroup` (`receivedOn` `YYYY-MM-DD`, `totalAmount`, `isVoided`) → many `Payment` (`chargeId` → `Charge`, `studentId` → `Student`, `recordedById` → `User`)
   - `ExamResult` (unique `[examId, studentId]`, `score` Decimal)
 - `Exam` (`subjectId`, `levelId`, `title`, `date` `YYYY-MM-DD`, `month` `YYYY-MM`, `maxScore`) → many `ExamResult`.
-- `Setting` (`key` PK, `value`) — stores system settings such as `businessName`.
+- `Setting` (composite PK `[tenantId, key]`, `value`) — stores isolated tenant settings such as `businessName`.
 
 ## Key Endpoints (under `/api`)
 
-All endpoints except `/health`, `/api/health`, `/api/auth/login`, and `/api/parent-inquiry` require `authenticate` (`Authorization: Bearer <jwt>`).
+All endpoints except `/health`, `/api/health`, `/api/auth/login`, and public `/api/parent-inquiry/:slug` routes require authentication (`Authorization: Bearer <jwt>`); `POST /api/tenants` instead requires the platform provisioning key.
 
 - `POST /api/auth/login` — Rate-limited (`loginRateLimiter`: 10 attempts / 15 min in production; skipped for localhost in non-production), clears attempts on success. Also `GET /api/auth/me`, `POST /api/auth/change-password`.
-- `POST /api/parent-inquiry` — **Public** inquiry by `phone` and optional `month` (`YYYY-MM`). Protected by `parentInquiryRateLimit` (`src/middleware/parentInquiryRateLimit.ts`: max **8** requests per **15 minutes** per IP, sets `Retry-After` header and returns `429 RATE_LIMIT_EXCEEDED`). Normalizes Arabic/Persian numerals in `studentPhone`/`guardianPhone` and returns student enrollments, attendance summary/records, due billing months, and exam results.
+- `GET /api/parent-inquiry/:slug` and `POST /api/parent-inquiry/:slug` — **Public**, tenant-slug-scoped portal metadata/inquiry by `phone` and optional `month` (`YYYY-MM`). Unknown/inactive slugs share a generic not-found response. `POST /api/parent-inquiry` is intentionally disabled; `GET /legacy-target` only indicates whether one active tenant exists. Inquiries are rate-limited (max **8** requests per **15 minutes** per IP) and normalize Arabic/Persian numerals.
+- `POST /api/tenants` — Platform-only tenant/owner creation endpoint for future onboarding, gated by server-side `PLATFORM_TENANT_CREATION_KEY` (`X-Platform-Tenant-Key`; never expose to browser clients); requires name, validated immutable slug, global username, and owner password.
 - `/api/users` — Admin-only assistant account CRUD and password resets.
 - `/api/students` — Search (`GET /` with `normalizeArabic`, pagination, subject/level/status/debt filters), register (`POST /`), profile (`GET /:id`); Admin-only `PATCH /:id`, `PATCH /:id/status`, `DELETE /:id` (soft delete).
 - `/api/subjects` & `/api/fees` — Read access for authenticated users (`GET /subjects`, `GET /subjects/levels`, `GET /fees`, `GET /fees/effective`); Admin-only create/update/delete.
@@ -53,7 +54,7 @@ All endpoints except `/health`, `/api/health`, `/api/auth/login`, and `/api/pare
 - `/api/payments` — `GET /` (Assistants must provide `studentId`), `GET /:id`, `POST /` (settle charges), `POST /subscription` (standalone monthly subscription); Admin-only `POST /:id/void` and `POST /groups/:id/void`.
 - `/api/reports` — `GET /statement/:studentId` (paginated charge/payment/attendance histories), `GET /debtors`, `GET /attendance`, `GET /attendance/student/:studentId` (optional `subjectId` filters held sessions and attendance while returning the student's subject options), `GET /collections`, `GET /waived`; Admin-only `GET /financial` (monthly subject/level totals and 20-item summary pagination), `GET /unconfirmed`.
 - `/api/exams` — Admin/Assistant: `GET /`, `POST /`, `GET /:examId/students`, `PUT /:examId/results`, `DELETE /:examId`, `GET /students/:studentId/results`.
-- `/api/dashboard` & `/api/settings` — Role-aware dashboard stats (`GET /dashboard`); settings read (`GET /settings`) and Admin-only update (`PATCH /settings`).
+- `/api/dashboard` & `/api/settings` — Tenant-scoped dashboard stats (includes `tenantSlug` for the portal share URL); settings read (`GET /settings`) and Admin-only tenant settings update (`PATCH /settings`).
 
 ## Verification & Database Commands
 

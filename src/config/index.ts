@@ -15,4 +15,5 @@ export const config = {
     name: process.env.ADMIN_NAME || 'Admin',
   },
   defaultBusinessName: process.env.DEFAULT_BUSINESS_NAME || 'Business',
+  platformTenantCreationKey: process.env.PLATFORM_TENANT_CREATION_KEY || '',
 };

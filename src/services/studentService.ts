@@ -1,4 +1,5 @@
 import prisma from '../prisma';
+import { getTenantId } from '../prisma';
 import { AppError } from '../middleware/errorHandler';
 import { normalizeArabic } from '../utils/arabic';
 import {
@@ -22,6 +23,7 @@ import {
 // ---------------------------------------------------------------------------
 
 interface RegisterStudentData {
+  tenantId?: string;
   fullName: string;
   enrollmentDate: string; // YYYY-MM-DD
   levelId: string;
@@ -125,6 +127,7 @@ const inFlightByFingerprint = new Map<string, Promise<RegisterStudentResult>>();
 
 function buildRegistrationFingerprint(data: RegisterStudentData): string {
   return JSON.stringify({
+    tenantId: data.tenantId ?? getTenantId(),
     fullName: normalizeArabic(data.fullName).replace(/\s+/g, ' ').trim(),
     enrollmentDate: data.enrollmentDate,
     levelId: data.levelId,
@@ -239,6 +242,7 @@ export async function registerStudent(
   data: RegisterStudentData,
   _userId: string
 ): Promise<RegisterStudentResult> {
+  data = { ...data, tenantId: data.tenantId ?? getTenantId() ?? undefined };
   const key = data.idempotencyKey?.trim();
   const fingerprint = buildRegistrationFingerprint(data);
   const now = Date.now();
@@ -318,6 +322,7 @@ async function resolveStudentIdsByLevel(levelId: string, month: string): Promise
       SELECT DISTINCT ON ("studentId") "studentId", "levelId"
       FROM "student_level_history"
       WHERE "month" <= ${month}
+        AND "tenantId" = ${getTenantId()}
       ORDER BY "studentId", "month" DESC
     ) sub
     WHERE "levelId" = ${levelId}
@@ -341,6 +346,7 @@ async function resolveStudentIdsBySubject(subjectId: string, month: string): Pro
     SELECT DISTINCT "studentId"
     FROM "student_subject_enrollments"
     WHERE "subjectId" = ${subjectId}
+      AND "tenantId" = ${getTenantId()}
       AND "month" <= ${month}
       AND ("endedMonth" IS NULL OR "endedMonth" >= ${month})
   `;
@@ -424,6 +430,7 @@ export async function searchStudents(query: SearchStudentsQuery) {
               ),
               ' AND '
             )}
+              AND "tenantId" = ${getTenantId()}
           `;
           const existingAnd = Array.isArray(where.AND)
             ? where.AND

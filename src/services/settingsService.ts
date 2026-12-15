@@ -1,4 +1,5 @@
 import prisma from '../prisma';
+import { getTenantId } from '../prisma';
 
 export async function getSettings(): Promise<Record<string, string>> {
   const settings = await prisma.setting.findMany();
@@ -10,6 +11,8 @@ export async function getSettings(): Promise<Record<string, string>> {
 }
 
 export async function updateSettings(data: { businessName?: string }) {
+  const tenantId = getTenantId();
+  if (!tenantId) throw new Error('Tenant context is required to update settings');
   const updates: Array<{ key: string; value: string }> = [];
 
   if (data.businessName !== undefined) {
@@ -25,8 +28,8 @@ export async function updateSettings(data: { businessName?: string }) {
 
   for (const { key, value } of updates) {
     await prisma.setting.upsert({
-      where: { key },
-      create: { key, value },
+      where: { tenantId_key: { tenantId, key } },
+      create: { tenantId, key, value },
       update: { value },
     });
   }

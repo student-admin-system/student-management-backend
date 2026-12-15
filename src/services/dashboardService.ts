@@ -1,4 +1,5 @@
 import prisma from '../prisma';
+import { getTenantId } from '../prisma';
 import { getCairoToday, getCurrentMonth, getCairoDayBounds } from '../utils/date';
 import { getUnconfirmedBillingList } from './billingService';
 import { ChargeStatus, Prisma } from '@prisma/client';
@@ -49,7 +50,7 @@ export async function getAdminDashboard() {
     }),
 
     // Business Name setting
-    prisma.setting.findUnique({
+    prisma.setting.findFirst({
       where: { key: 'businessName' },
     }),
 
@@ -60,6 +61,7 @@ export async function getAdminDashboard() {
   ]);
 
   const businessName = businessSetting?.value || 'الأستاذ أحمد فوزي';
+  const tenant = await prisma.tenant.findUnique({ where: { id: getTenantId()! } });
 
   const totalOutstanding = unpaidCharges.reduce(
     (sum, c) => sum.add(c.amount),
@@ -74,6 +76,7 @@ export async function getAdminDashboard() {
   return {
     today,
     businessName,
+    tenantSlug: tenant?.slug,
     activeStudentsCount,
     attendanceTodayCount: attendanceCount,
     todayAttendanceCount: attendanceCount,
@@ -116,7 +119,7 @@ export async function getAssistantDashboard() {
     }),
 
     // Business Name setting
-    prisma.setting.findUnique({
+    prisma.setting.findFirst({
       where: { key: 'businessName' },
     }),
 
@@ -127,6 +130,7 @@ export async function getAssistantDashboard() {
   ]);
 
   const businessName = businessSetting?.value || 'الأستاذ أحمد فوزي';
+  const tenant = await prisma.tenant.findUnique({ where: { id: getTenantId()! } });
 
   const todayCollections = todayPayments.reduce(
     (sum, p) => sum.add(p.amount),
@@ -136,6 +140,7 @@ export async function getAssistantDashboard() {
   return {
     today,
     businessName,
+    tenantSlug: tenant?.slug,
     activeStudentsCount,
     attendanceTodayCount: attendanceCount,
     todayAttendanceCount: attendanceCount,

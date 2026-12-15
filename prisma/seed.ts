@@ -9,6 +9,11 @@ async function main() {
 
   // Create admin user
   const passwordHash = await bcrypt.hash(config.admin.password, 12);
+  const tenant = await prisma.tenant.upsert({
+    where: { slug: 'islam-rashad' },
+    update: { name: 'إسلام محمد رشاد', isActive: true },
+    create: { id: 'default-islam-rashad', name: 'إسلام محمد رشاد', slug: 'islam-rashad', isActive: true },
+  });
 
   await prisma.user.upsert({
     where: { username: config.admin.username },
@@ -18,17 +23,19 @@ async function main() {
       passwordHash,
       name: config.admin.name,
       role: 'ADMIN',
+      tenantId: tenant.id,
     },
   });
   console.log(`Admin user "${config.admin.username}" created/verified`);
 
   // Upsert businessName setting
   await prisma.setting.upsert({
-    where: { key: 'businessName' },
+    where: { tenantId_key: { tenantId: tenant.id, key: 'businessName' } },
     update: {},
     create: {
       key: 'businessName',
       value: config.defaultBusinessName,
+      tenantId: tenant.id,
     },
   });
   console.log(`Setting "businessName" set to "${config.defaultBusinessName}"`);

@@ -1,4 +1,5 @@
 import prisma from '../prisma';
+import { getTenantId } from '../prisma';
 import { AppError } from '../middleware/errorHandler';
 import { getMonthlyLessonNumber, getStudentAttendanceReport } from './attendanceService';
 import { getUnconfirmedBillingList } from './billingService';
@@ -250,6 +251,7 @@ export async function getDebtorsList(
         SELECT DISTINCT ON ("studentId") "studentId", "levelId"
         FROM "student_level_history"
         WHERE "month" <= ${currentMonth}
+          AND "tenantId" = ${getTenantId()}
         ORDER BY "studentId", "month" DESC
       ) sub
       WHERE "levelId" = ${filters.levelId}
@@ -262,6 +264,7 @@ export async function getDebtorsList(
       SELECT DISTINCT "studentId"
       FROM "student_subject_enrollments"
       WHERE "subjectId" = ${filters.subjectId}
+        AND "tenantId" = ${getTenantId()}
         AND "month" <= ${currentMonth}
         AND ("endedMonth" IS NULL OR "endedMonth" >= ${currentMonth})
     `;
