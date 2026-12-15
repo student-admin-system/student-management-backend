@@ -27,6 +27,7 @@ export function buildPaginatedResponse<T>(
     data,
     total: totalItems,
     page: params.page,
+    pageSize: params.pageSize,
     limit: params.pageSize,
     totalPages,
     pagination: {

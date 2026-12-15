@@ -128,6 +128,7 @@ export async function getParentInquiry(phone: string, requestedMonth?: string) {
             where: {
               levelId: level.id,
               subjectId: { in: subjectIds },
+              cancelledAt: null,
               date: {
                 gte: `${month}-01`,
                 lte: today < `${month}-31` ? today : `${month}-31`,

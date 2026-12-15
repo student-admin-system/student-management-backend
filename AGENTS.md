@@ -7,7 +7,7 @@ Express 5 + TypeScript + Prisma + PostgreSQL REST API for **طلّابي (Tollab
 - `prisma/`
   - `schema.prisma` — PostgreSQL data model, enums, and relations
   - `seed.ts` — Seeds default admin user and initial settings (`npm run seed`)
-  - `migrations/` — Prisma SQL migrations (`init`, `v2_migration`, `student_soft_delete`, `add_exams_and_grades`)
+  - `migrations/` — Prisma SQL migrations for the initial schema, billing v2, soft deletion, exams, multi-subject enrollments/index fixes, and empty lesson cancellation
 - `src/`
   - `app.ts` — Express app setup (`helmet`, CORS, JSON body parser, `/health` & `/api/health`, `/api/*` route mounting, 404 & error handler)
   - `index.ts` — Local entry point: boots `embedded-postgres` on port `54332`, creates `sms_db`, runs `prisma migrate deploy` and `seed.ts`, and listens on `PORT` (`4000`) unless `VERCEL` is set
@@ -24,14 +24,15 @@ Express 5 + TypeScript + Prisma + PostgreSQL REST API for **طلّابي (Tollab
 ## Core Models & Relations (`prisma/schema.prisma`)
 
 - `User` (`role`: `ADMIN` | `ASSISTANT`, `isActive`) — records `Attendance`, `Payment`, and `PaymentGroup`.
-- `Subject` → many `Level` (unique `[subjectId, name]`) and `Exam`.
-- `Level` → belongs to `Subject`; has many `Fee` (unique `[levelId, month]`), `Lesson` (unique `[levelId, date]`), `StudentCombinationHistory`, and `Exam`.
+- `Subject` is independent of `Level`; `LevelSubject` (unique `[levelId, subjectId]`) defines the subjects offered within each level. `Subject` also owns exams.
+- `Level` is the student's single stage/grade and has many subject offerings, subject enrollments, fees (unique `[levelId, subjectId, month]`), lessons (unique `[levelId, subjectId, date]`, optional `cancelledAt` soft-cancels empty sessions), and exams.
 - `Student` (`studentNumber` sequence, `normalizedName`, `enrollmentDate` `YYYY-MM-DD`, `status` `ACTIVE` | `INACTIVE`, `deletedAt` soft delete) →
-  - `StudentCombinationHistory` (unique `[studentId, month]` → `Level`)
+  - `StudentLevelHistory` (unique `[studentId, month]` → `Level`)
+  - `StudentSubjectEnrollment` (one row per enrolled subject and start month, with `endedMonth`, `isActive`, and subject-scoped student number; uniqueness `[studentId, subjectId, month]`)
   - `StudentStatusHistory` (`status`, `effectiveDate` `YYYY-MM-DD`)
-  - `MonthlyBillingState` (unique `[studentId, month]`, `method`: `SUBSCRIPTION` | `PER_LESSON`, `isConfirmed`)
-  - `Attendance` (`lessonId` → `Lesson`, `recordedById` → `User`, `isVoided`)
-  - `Charge` (`billedMonth` `YYYY-MM`, `type`: `SUBSCRIPTION` | `PER_LESSON`, `status`: `UNPAID` | `PAID` | `VOIDED` | `WAIVED`, `source`: `ATTENDANCE` | `MONTHLY_CONFIRMATION`, optional `attendanceId`)
+  - `MonthlyBillingState` (unique `[studentId, subjectId, month]`, `method`: `SUBSCRIPTION` | `PER_LESSON`, `isConfirmed`)
+  - `Attendance` (`lessonId` → level+subject+date `Lesson`, `recordedById` → `User`, `isVoided`)
+  - `Charge` (`billedMonth` `YYYY-MM`, subject/level scoped when applicable, `type`: `SUBSCRIPTION` | `PER_LESSON`, `status`: `UNPAID` | `PAID` | `VOIDED` | `WAIVED`, `source`: `ATTENDANCE` | `MONTHLY_CONFIRMATION`, optional `attendanceId`)
   - `PaymentGroup` (`receivedOn` `YYYY-MM-DD`, `totalAmount`, `isVoided`) → many `Payment` (`chargeId` → `Charge`, `studentId` → `Student`, `recordedById` → `User`)
   - `ExamResult` (unique `[examId, studentId]`, `score` Decimal)
 - `Exam` (`subjectId`, `levelId`, `title`, `date` `YYYY-MM-DD`, `month` `YYYY-MM`, `maxScore`) → many `ExamResult`.
@@ -46,11 +47,11 @@ All endpoints except `/health`, `/api/health`, `/api/auth/login`, and `/api/pare
 - `/api/users` — Admin-only assistant account CRUD and password resets.
 - `/api/students` — Search (`GET /` with `normalizeArabic`, pagination, subject/level/status/debt filters), register (`POST /`), profile (`GET /:id`); Admin-only `PATCH /:id`, `PATCH /:id/status`, `DELETE /:id` (soft delete).
 - `/api/subjects` & `/api/fees` — Read access for authenticated users (`GET /subjects`, `GET /subjects/levels`, `GET /fees`, `GET /fees/effective`); Admin-only create/update/delete.
-- `/api/attendance` — `GET /lesson`, `GET /student/:studentId`, `POST /` (records attendance + optional `billingAction`), `POST /:id/void` (Admin or same-Cairo-day Assistant).
+- `/api/attendance` — `GET /lesson?levelId=...&subjectId=...&date=...` (subject-scoped recorded and eligible-not-yet-attended lists with counts), `GET /student/:studentId`, `POST /` (records attendance + optional `billingAction`), `POST /:id/void` (Admin or same-Cairo-day Assistant; per-lesson charge/payment is voided and the empty session is soft-cancelled when its last present record is cancelled).
 - `/api/billing` — Admin-only `GET /selection`, `GET /candidates`, `GET /unconfirmed`, `POST /confirm`, `POST /reopen`; Admin/Assistant `PATCH /method`.
 - `/api/charges` — `GET /` (Assistants must provide `studentId`), `GET /:id`, `POST /:id/waive` (Admin/Assistant).
 - `/api/payments` — `GET /` (Assistants must provide `studentId`), `GET /:id`, `POST /` (settle charges), `POST /subscription` (standalone monthly subscription); Admin-only `POST /:id/void` and `POST /groups/:id/void`.
-- `/api/reports` — `GET /statement/:studentId`, `GET /debtors`, `GET /attendance`, `GET /attendance/student/:studentId`, `GET /collections`; Admin-only `GET /financial`, `GET /unconfirmed`.
+- `/api/reports` — `GET /statement/:studentId` (paginated charge/payment/attendance histories), `GET /debtors`, `GET /attendance`, `GET /attendance/student/:studentId` (optional `subjectId` filters held sessions and attendance while returning the student's subject options), `GET /collections`, `GET /waived`; Admin-only `GET /financial` (monthly subject/level totals and 20-item summary pagination), `GET /unconfirmed`.
 - `/api/exams` — Admin/Assistant: `GET /`, `POST /`, `GET /:examId/students`, `PUT /:examId/results`, `DELETE /:examId`, `GET /students/:studentId/results`.
 - `/api/dashboard` & `/api/settings` — Role-aware dashboard stats (`GET /dashboard`); settings read (`GET /settings`) and Admin-only update (`PATCH /settings`).
 
@@ -71,3 +72,10 @@ npm run seed                                 # Run prisma/seed.ts via tsx
 ```
 
 > **Note:** Integration tests (`billing.test.ts`, `security.test.ts`, `examService.test.ts`, `parentInquiryService.test.ts`) require a running PostgreSQL instance matching `DATABASE_URL` in `.env` (e.g., started via `npm run dev`).
+
+## Multi-Subject and Search Invariants
+
+- Never infer a subject from a level when a request/report can carry an explicit `subjectId`. Match charges and payments through their subject-scoped charge and match lessons by `levelId + subjectId + date`.
+- Historical finance totals are based on billed month and subject/level charge/payment data, not only on whether the student remains enrolled in that month. Safely attributable legacy null-subject charges are included; ambiguous ones must remain visible in an unassigned summary row instead of being silently dropped or double-counted.
+- Name search is token-based and order-independent. Normalize both query and stored Arabic names; legacy rows may have an empty `normalizedName`, so search must also handle normalized `fullName`.
+- Business dates/months use Cairo helpers; numeric pagination defaults to 20 and responses expose `page`, `pageSize`, `total`, and `totalPages`.

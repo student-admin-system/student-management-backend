@@ -12,7 +12,12 @@ router.use(authenticate);
 // GET /api/reports/statement/:studentId (Admin + Assistant)
 router.get('/statement/:studentId', async (req, res, next) => {
   try {
-    const statement = await reportService.getStudentStatement(req.params.studentId as string);
+    const statement = await reportService.getStudentStatement(req.params.studentId as string, {
+      chargesPage: req.query.chargesPage as string | undefined,
+      paymentsPage: req.query.paymentsPage as string | undefined,
+      attendancePage: req.query.attendancePage as string | undefined,
+      pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
+    });
     res.json(statement);
   } catch (error) {
     next(error);
@@ -113,7 +118,10 @@ router.get('/waived', requireAdminOrAssistant, async (req, res, next) => {
 router.get('/financial', requireAdmin, async (req, res, next) => {
   try {
     const month = (req.query.month as string) || getCurrentMonth();
-    const summary = await reportService.getMonthlyFinancialSummary(month);
+    const summary = await reportService.getMonthlyFinancialSummary(month, {
+      page: req.query.page as string | undefined,
+      pageSize: (req.query.pageSize || req.query.limit) as string | undefined,
+    });
     res.json(summary);
   } catch (error) {
     next(error);

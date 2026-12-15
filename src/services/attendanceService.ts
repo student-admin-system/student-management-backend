@@ -11,13 +11,12 @@ import {
   isMonthValid,
 } from '../utils/date';
 import { getEffectiveFee } from './feeService';
-import { Prisma } from '@prisma/client';
+import { ChargeStatus, Prisma } from '@prisma/client';
 import { buildPaginatedResponse, parsePagination } from '../utils/pagination';
 import { normalizeArabic } from '../utils/arabic';
 import {
   activeEnrollmentWhere,
   assertStudentEnrolledInSubject,
-  enrollmentCoverageWhere,
   getStudentLevelForMonth,
 } from './enrollmentService';
 
@@ -66,6 +65,7 @@ export async function getMonthlyLessonNumber(
     where: {
       levelId,
       subjectId,
+      cancelledAt: null,
       date: {
         gte: `${month}-01`,
         lte: date,
@@ -170,7 +170,7 @@ export async function recordAttendance(data: RecordAttendanceInput) {
   );
 
   // Find or create lesson (unique by levelId + subjectId + date)
-  let lesson: { id: string; levelId: string; subjectId: string; date: string } | null;
+  let lesson: { id: string; levelId: string; subjectId: string; date: string; cancelledAt: Date | null } | null;
   if (data.lessonDate === today) {
     lesson = await prisma.lesson.upsert({
       where: {
@@ -180,7 +180,7 @@ export async function recordAttendance(data: RecordAttendanceInput) {
           date: data.lessonDate,
         },
       },
-      update: {},
+      update: { cancelledAt: null },
       create: { levelId: data.levelId, subjectId: data.subjectId, date: data.lessonDate },
     });
   } else {
@@ -193,7 +193,7 @@ export async function recordAttendance(data: RecordAttendanceInput) {
         },
       },
     });
-    if (!lesson) {
+    if (!lesson || lesson.cancelledAt) {
       throw new AppError(
         400,
         'NO_LESSON_ON_DATE',
@@ -535,6 +535,7 @@ export async function voidAttendance(
   const now = new Date();
 
   const result = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "lessons" WHERE "id" = ${attendance.lessonId} FOR UPDATE`;
     await tx.attendance.update({
       where: { id: attendanceId },
       data: { isVoided: true, voidedAt: now },
@@ -597,21 +598,23 @@ export async function voidAttendance(
       where: { lessonId: attendance.lessonId, isVoided: false },
     });
     let lessonDeleted = false;
+    let lessonCancelled = false;
     if (remainingAttendanceCount === 0) {
-      // Attendance.lessonId is Restrict, so remove the (now voided) attendance
-      // rows before removing the empty lesson. Charges keep their history via
-      // Charge.attendanceId onDelete: SetNull.
-      await tx.attendance.deleteMany({ where: { lessonId: attendance.lessonId } });
-      await tx.lesson.delete({ where: { id: attendance.lessonId } });
+      await tx.lesson.update({
+        where: { id: attendance.lessonId },
+        data: { cancelledAt: now },
+      });
       lessonDeleted = true;
+      lessonCancelled = true;
     }
 
-    return { voidedPayments, lessonDeleted };
+    return { voidedPayments, lessonDeleted, lessonCancelled };
   });
 
   return {
     voided: true,
     lessonDeleted: result.lessonDeleted,
+    lessonCancelled: result.lessonCancelled,
     voidedChargesCount: perLessonCharges.length,
     voidedPaymentsCount: result.voidedPayments,
     hadPaidPerLesson,
@@ -689,17 +692,29 @@ export async function getLessonAttendance(
               id: true,
               studentNumber: true,
               fullName: true,
+              status: true,
               deletedAt: true,
             },
           },
           recordedBy: { select: { id: true, name: true } },
+          charges: {
+            where: { status: { not: ChargeStatus.VOIDED } },
+            select: {
+              type: true,
+              status: true,
+              payments: {
+                where: { isVoided: false },
+                select: { id: true },
+              },
+            },
+          },
         },
         orderBy: { entryTimestamp: 'asc' },
       },
     },
   });
 
-  if (!lesson) {
+  if (lesson?.cancelledAt || (!lesson && compareDates(date, getCairoToday()) > 0)) {
     const emptyRecordedPagination = buildPaginationMeta(recordedPage, pageSize, 0);
     const emptyAbsentPagination = buildPaginationMeta(absentPage, pageSize, 0);
     return {
@@ -720,7 +735,7 @@ export async function getLessonAttendance(
     };
   }
 
-  const lessonNumber = await getMonthlyLessonNumber(levelId, subjectId, date);
+  const lessonNumber = lesson ? await getMonthlyLessonNumber(levelId, subjectId, date) : 0;
   const lessonMonth = getMonthFromDate(date);
 
   const studentsWithEnrollment = await prisma.student.findMany({
@@ -739,6 +754,7 @@ export async function getLessonAttendance(
       id: true,
       studentNumber: true,
       fullName: true,
+      status: true,
       enrollmentDate: true,
       statusHistories: {
         where: { effectiveDate: { lte: date } },
@@ -750,16 +766,17 @@ export async function getLessonAttendance(
     orderBy: { studentNumber: 'asc' },
   });
 
-  const attendedStudentIds = new Set(lesson.attendances.map((a) => a.studentId));
+  const attendances = lesson?.attendances ?? [];
+  const attendedStudentIds = new Set(attendances.map((a) => a.studentId));
 
   const absentStudents = studentsWithEnrollment.filter((s) => {
     const latestStatus = s.statusHistories[0];
-    if (!latestStatus || latestStatus.status !== 'ACTIVE') return false;
+    if ((latestStatus?.status ?? s.status) !== 'ACTIVE') return false;
     if (compareDates(s.enrollmentDate, date) > 0) return false;
     return !attendedStudentIds.has(s.id);
   });
 
-  const filteredAttendances = lesson.attendances.filter((att) =>
+  const filteredAttendances = attendances.filter((att) =>
     matchesSearch(att.student)
   );
   const filteredAbsentStudents = absentStudents.filter((student) =>
@@ -790,7 +807,7 @@ export async function getLessonAttendance(
 
   return {
     lesson,
-    lessonExists: true,
+    lessonExists: !!lesson,
     lessonNumber,
     attendances: pagedAttendances,
     informationalAbsentList: pagedAbsentStudents.map((s) => ({
@@ -798,7 +815,7 @@ export async function getLessonAttendance(
       studentNumber: s.studentNumber,
       fullName: s.fullName,
     })),
-    recordedStudentIds: lesson.attendances.map((attendance) => attendance.studentId),
+    recordedStudentIds: attendances.map((attendance) => attendance.studentId),
     recordedTotal: filteredAttendances.length,
     absentTotal: filteredAbsentStudents.length,
     pagination: recordedPagination,
@@ -838,7 +855,6 @@ export async function getStudentAttendanceReport(
       status: true,
       level: true,
       subjectEnrollments: {
-        where: enrollmentCoverageWhere(month),
         include: { subject: true },
         orderBy: { subjectStudentNumber: 'asc' },
       },
@@ -855,17 +871,28 @@ export async function getStudentAttendanceReport(
   }
 
   const allEnrollments = student.subjectEnrollments;
-  const enrolledSubjects = allEnrollments.map((enrollment) => ({
+  const monthEnrollments = allEnrollments.filter(
+    (enrollment) =>
+      enrollment.month <= month &&
+      (!enrollment.endedMonth || enrollment.endedMonth >= month)
+  );
+  const uniqueSubjectEnrollments = Array.from(
+    new Map(
+      allEnrollments.map((enrollment) => [enrollment.subjectId, enrollment])
+    ).values()
+  );
+  const enrolledSubjects = uniqueSubjectEnrollments.map((enrollment) => ({
     subjectId: enrollment.subjectId,
     subjectName: enrollment.subject.name,
     subjectStudentNumber: enrollment.subjectStudentNumber,
   }));
   const selectedEnrollments = options.subjectId
-    ? allEnrollments.filter((enrollment) => enrollment.subjectId === options.subjectId)
-    : allEnrollments;
+    ? monthEnrollments.filter((enrollment) => enrollment.subjectId === options.subjectId)
+    : monthEnrollments;
   const subjects = selectedEnrollments.map((enrollment) => enrollment.subject);
   const subjectIds = subjects.map((subject) => subject.id);
   const selectedSubjectId = options.subjectId ?? null;
+  const profileSubjects = monthEnrollments.map((enrollment) => enrollment.subject);
   const studentSummary = {
     id: student.id,
     studentNumber: student.studentNumber,
@@ -874,9 +901,9 @@ export async function getStudentAttendanceReport(
     enrollmentDate: student.enrollmentDate,
     status: student.status,
     levelName: student.level?.name ?? '',
-    subjectName: subjects.map((subject) => subject.name).join(' / '),
+    subjectName: profileSubjects.map((subject) => subject.name).join(' / '),
     combination: student.level
-      ? `${student.level.name}${subjects.length ? ` - ${subjects.map((s) => s.name).join(' / ')}` : ''}`
+      ? `${student.level.name}${profileSubjects.length ? ` - ${profileSubjects.map((s) => s.name).join(' / ')}` : ''}`
       : '',
   };
 
@@ -916,6 +943,7 @@ export async function getStudentAttendanceReport(
     where: {
       levelId: student.level.id,
       subjectId: { in: subjectIds },
+      cancelledAt: null,
       date: { gte: monthStart, lte: endDate },
     },
     include: {

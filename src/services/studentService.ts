@@ -402,18 +402,35 @@ export async function searchStudents(query: SearchStudentsQuery) {
           { guardianPhone: { contains: phoneDigits } },
         ];
       } else {
-        // Flexible multi-token match: every query word may appear anywhere in
-        // the normalized multi-part student name (order independent).
+        // Normalize the stored name at query time too: older rows may not have
+        // had normalizedName backfilled when the multi-subject schema shipped.
         const normalizedTokens = normalizeArabic(trimmed)
           .split(/\s+/)
           .filter(Boolean);
         if (normalizedTokens.length > 0) {
-          where.AND = normalizedTokens.map((token) => ({
-            OR: [
-              { normalizedName: { contains: token, mode: 'insensitive' } },
-              { fullName: { contains: token, mode: 'insensitive' } },
-            ],
-          }));
+          const matchingStudents = await prisma.$queryRaw<Array<{ id: string }>>`
+            SELECT "id"
+            FROM "students"
+            WHERE ${Prisma.join(
+              normalizedTokens.map(
+                (token) => Prisma.sql`
+                  lower(regexp_replace(
+                    translate(COALESCE("normalizedName", '') || ' ' || "fullName", 'أإآةىـ', 'اااهي'),
+                    '[ؐ-ؚٰ]',
+                    '',
+                    'g'
+                  )) LIKE '%' || lower(${token}) || '%'
+                `
+              ),
+              ' AND '
+            )}
+          `;
+          const existingAnd = Array.isArray(where.AND)
+            ? where.AND
+            : where.AND
+              ? [where.AND]
+              : [];
+          where.AND = [...existingAnd, { id: { in: matchingStudents.map(({ id }) => id) } }];
         }
       }
     }

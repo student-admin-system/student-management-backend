@@ -5,13 +5,14 @@ import jwt from 'jsonwebtoken';
 import app from './app';
 import { config } from './config';
 import prisma from './prisma';
-import { recordAttendance, voidAttendance, getLessonAttendance, getStudentAttendanceReport } from './services/attendanceService';
+import { getLessonAttendance, getMonthlyLessonNumber, getStudentAttendanceReport, recordAttendance, voidAttendance } from './services/attendanceService';
 import { changeCurrentMonthlyBillingMethod, getBillingSelectionList, getUnconfirmedBillingList } from './services/billingService';
 import { listCharges } from './services/chargeService';
 import { listPaymentGroups } from './services/paymentService';
-import { getDailyCollections, getDebtorsList, getWaivedChargesReport } from './services/reportService';
+import { getDailyCollections, getDebtorsList, getMonthlyFinancialSummary, getStudentStatement, getWaivedChargesReport } from './services/reportService';
 import { registerStudent, searchStudents } from './services/studentService';
 import { getCairoToday, getCurrentMonth, getPreviousMonth } from './utils/date';
+import { normalizeArabic } from './utils/arabic';
 
 describe('Phase 1 Stage 2 backend enhancements', () => {
   const suffix = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
@@ -99,6 +100,7 @@ describe('Phase 1 Stage 2 backend enhancements', () => {
     const student = await prisma.student.create({
       data: {
         fullName,
+        normalizedName: normalizeArabic(fullName),
         enrollmentDate,
         levelId,
         levelHistories: { create: { levelId, month: prevMonth } },
@@ -175,11 +177,15 @@ describe('Phase 1 Stage 2 backend enhancements', () => {
   it('matches multi-token Arabic search anywhere in a multi-part name', async () => {
     const { level, subjects } = await createStructure();
     const unique = `Tok${suffix.replace(/[^a-zA-Z0-9]/g, '')}`;
-    await createStudent(level.id, [subjects[0].id], `محمد أحمد العلي ${unique}`);
+    const student = await createStudent(level.id, [subjects[0].id], `محمد أحمد العلي ${unique}`);
+    await prisma.student.update({
+      where: { id: student.id },
+      data: { normalizedName: '' },
+    });
     const found = await searchStudents({ q: `العلي محمد ${unique}`, page: 1, pageSize: 20 });
     expect(found.data.some((student) => student.fullName.includes(unique))).toBe(true);
 
-    const reordered = await searchStudents({ q: `أحمد محمد ${unique}`, page: 1, pageSize: 20 });
+    const reordered = await searchStudents({ q: `الْعَلِي محمَّد ${unique}`, page: 1, pageSize: 20 });
     expect(reordered.data.some((student) => student.fullName.includes(unique))).toBe(true);
   });
 
@@ -220,11 +226,11 @@ describe('Phase 1 Stage 2 backend enhancements', () => {
         },
       })
     ).toBe(0);
-    expect(
-      await prisma.lesson.findUnique({
-        where: { levelId_subjectId_date: { levelId: level.id, subjectId: subjects[0].id, date: today } },
-      })
-    ).toBeNull();
+    const cancelledLesson = await prisma.lesson.findUnique({
+      where: { levelId_subjectId_date: { levelId: level.id, subjectId: subjects[0].id, date: today } },
+    });
+    expect(cancelledLesson?.cancelledAt).toBeInstanceOf(Date);
+    expect(result.lessonCancelled).toBe(true);
   });
 
   it('cancels deferred/unpaid per-lesson attendance and voids the charge with no debt', async () => {
@@ -238,6 +244,7 @@ describe('Phase 1 Stage 2 backend enhancements', () => {
       billingAction: 'ATTEND_UNPAID',
       recordedById: adminId,
     });
+
     expect(recorded.charge?.status).toBe('UNPAID');
 
     const result = await voidAttendance(recorded.attendance.id, adminId, 'ADMIN');
@@ -248,6 +255,80 @@ describe('Phase 1 Stage 2 backend enhancements', () => {
     expect(
       await prisma.charge.count({ where: { studentId: student.id, status: 'UNPAID' } })
     ).toBe(0);
+  });
+
+  it('keeps a lesson until its last present record is cancelled, then removes the empty session', async () => {
+    const { level, subjects } = await createStructure();
+    const students = await Promise.all([
+      createStudent(level.id, [subjects[0].id], `طالب حضور أول ${suffix}`, 1),
+      createStudent(level.id, [subjects[0].id], `طالب حضور ثان ${suffix}`, 2),
+    ]);
+    const recorded = [];
+    for (const student of students) {
+      recorded.push(await recordAttendance({
+        studentId: student.id,
+        levelId: level.id,
+        subjectId: subjects[0].id,
+        lessonDate: today,
+        billingAction: 'ATTEND_UNPAID',
+        recordedById: adminId,
+      }));
+    }
+
+    const firstCancellation = await voidAttendance(recorded[0].attendance.id, adminId, 'ADMIN');
+    expect(firstCancellation.lessonDeleted).toBe(false);
+    expect((await getLessonAttendance(level.id, subjects[0].id, today)).recordedTotal).toBe(1);
+
+    const finalCancellation = await voidAttendance(recorded[1].attendance.id, adminId, 'ADMIN');
+    expect(finalCancellation.lessonDeleted).toBe(true);
+    expect(finalCancellation.lessonCancelled).toBe(true);
+    expect(await getMonthlyLessonNumber(level.id, subjects[0].id, today)).toBe(0);
+    expect((await getLessonAttendance(level.id, subjects[0].id, today)).lessonExists).toBe(false);
+  });
+
+  it('counts legacy active students without status-history rows in the not-yet-attended list', async () => {
+    const { level, subjects } = await createStructure();
+    const student = await createStudent(level.id, [subjects[0].id], `طالب حالة قديمة ${suffix}`);
+    await prisma.studentStatusHistory.deleteMany({ where: { studentId: student.id } });
+    await prisma.lesson.create({
+      data: { levelId: level.id, subjectId: subjects[0].id, date: today },
+    });
+
+    const result = await getLessonAttendance(level.id, subjects[0].id, today);
+    expect(result.recordedTotal).toBe(0);
+    expect(result.absentTotal).toBe(1);
+    expect(result.informationalAbsentList[0].id).toBe(student.id);
+  });
+
+  it('returns accurate recorded and not-yet-attended counts from the attendance route', async () => {
+    const { level, subjects } = await createStructure();
+    const present = await createStudent(level.id, [subjects[0].id], `طالب حاضر عداد ${suffix}`, 1);
+    await createStudent(level.id, [subjects[0].id], `طالب لم يحضر عداد ${suffix}`, 2);
+    const initialResponse = await request(app)
+      .get('/api/attendance/lesson')
+      .query({ levelId: level.id, subjectId: subjects[0].id, date: today })
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(initialResponse.status).toBe(200);
+    expect(initialResponse.body.recordedTotal).toBe(0);
+    expect(initialResponse.body.absentTotal).toBe(2);
+
+    await recordAttendance({
+      studentId: present.id,
+      levelId: level.id,
+      subjectId: subjects[0].id,
+      lessonDate: today,
+      billingAction: 'ATTEND_UNPAID',
+      recordedById: adminId,
+    });
+
+    const response = await request(app)
+      .get('/api/attendance/lesson')
+      .query({ levelId: level.id, subjectId: subjects[0].id, date: today })
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(response.status).toBe(200);
+    expect(response.body.recordedTotal).toBe(1);
+    expect(response.body.absentTotal).toBe(1);
+    expect(response.body.attendances[0].studentId).toBe(present.id);
   });
 
   it('keeps subscription billing intact when subscription attendance is cancelled', async () => {
@@ -344,6 +425,7 @@ describe('Phase 1 Stage 2 backend enhancements', () => {
     const lessonA = await prisma.lesson.create({
       data: { levelId: level.id, subjectId: subjects[0].id, date: today },
     });
+
     await prisma.lesson.create({
       data: { levelId: level.id, subjectId: subjects[1].id, date: today },
     });
@@ -374,7 +456,201 @@ describe('Phase 1 Stage 2 backend enhancements', () => {
         totalAbsent: 1,
       },
     ]);
+    expect(onlyB.student.subjectName).toContain(subjects[0].name);
+    expect(onlyB.student.subjectName).toContain(subjects[1].name);
     expect(lessonA).toBeTruthy();
+  });
+
+  it('keeps historical enrollment subjects available while filtering report sessions to the selected month', async () => {
+    const { level, subjects } = await createStructure([`تاريخ أ ${suffix}`, `تاريخ ب ${suffix}`]);
+    const student = await createStudent(
+      level.id,
+      [subjects[0].id, subjects[1].id],
+      `طالب مواد تاريخية ${suffix}`
+    );
+    await prisma.studentSubjectEnrollment.updateMany({
+      where: { studentId: student.id, subjectId: subjects[0].id },
+      data: { endedMonth: prevMonth, isActive: false },
+    });
+    await prisma.lesson.create({
+      data: { levelId: level.id, subjectId: subjects[0].id, date: `${prevMonth}-15` },
+    });
+
+    const report = await getStudentAttendanceReport(student.id, { month });
+    expect(report.subjects.map((subject) => subject.subjectId)).toContain(subjects[0].id);
+    expect(report.subjects.map((subject) => subject.subjectId)).toContain(subjects[1].id);
+    expect(report.summary.totalHeld).toBe(0);
+  });
+
+  it('paginates statement charges while preserving whole-student financial totals', async () => {
+    const { level, subjects } = await createStructure();
+    const student = await createStudent(level.id, [subjects[0].id], `طالب كشف ${suffix}`);
+    for (let index = 0; index < 3; index++) {
+      await prisma.charge.create({
+        data: {
+          studentId: student.id,
+          levelId: level.id,
+          subjectId: subjects[0].id,
+          billedMonth: month,
+          type: 'SUBSCRIPTION',
+          amount: 25 + index,
+          source: 'MONTHLY_CONFIRMATION',
+          status: index === 0 ? 'UNPAID' : 'WAIVED',
+          ...(index > 0 ? { waivedAt: new Date() } : {}),
+        },
+      });
+    }
+
+    const firstPage = await getStudentStatement(student.id, {
+      chargesPage: 1,
+      paymentsPage: 1,
+      pageSize: 2,
+    });
+    expect(firstPage.charges).toHaveLength(2);
+    expect(firstPage.chargesPagination.total).toBe(3);
+    expect(firstPage.chargesPagination.totalPages).toBe(2);
+    expect(firstPage.totalCharged).toBe('78');
+    expect(firstPage.outstandingBalance).toBe('25');
+
+    const secondPage = await getStudentStatement(student.id, {
+      chargesPage: 2,
+      paymentsPage: 1,
+      pageSize: 2,
+    });
+    expect(secondPage.charges).toHaveLength(1);
+    expect(secondPage.chargesPagination.page).toBe(2);
+  });
+
+  it('paginates the financial summary while keeping aggregate totals across all subjects', async () => {
+    await createStructure([`ملخص أ ${suffix}`, `ملخص ب ${suffix}`]);
+    const report = await getMonthlyFinancialSummary(month, { page: 2, pageSize: 1 });
+    expect(report.total).toBeGreaterThanOrEqual(2);
+    expect(report.summary).toHaveLength(1);
+    expect(report.page).toBe(2);
+    expect(report.pageSize).toBe(1);
+    expect(report.totalPages).toBe(report.total);
+    expect(Number(report.summaryTotals.charged)).toBeGreaterThanOrEqual(0);
+  });
+
+  it('includes existing monthly charges and payments even when enrollment ended before the report month', async () => {
+    const { level, subjects } = await createStructure();
+    const student = await createStudent(level.id, [subjects[0].id], `طالب رسوم تاريخية ${suffix}`);
+    await prisma.studentSubjectEnrollment.updateMany({
+      where: { studentId: student.id, subjectId: subjects[0].id },
+      data: { endedMonth: prevMonth, isActive: false },
+    });
+    const charge = await prisma.charge.create({
+      data: {
+        studentId: student.id,
+        levelId: level.id,
+        subjectId: subjects[0].id,
+        billedMonth: month,
+        type: 'SUBSCRIPTION',
+        amount: 125,
+        source: 'MONTHLY_CONFIRMATION',
+        status: 'PAID',
+      },
+    });
+    const group = await prisma.paymentGroup.create({
+      data: {
+        studentId: student.id,
+        subjectId: subjects[0].id,
+        receivedOn: today,
+        recordedById: adminId,
+        totalAmount: 125,
+      },
+    });
+    await prisma.payment.create({
+      data: {
+        paymentGroupId: group.id,
+        studentId: student.id,
+        chargeId: charge.id,
+        amount: 125,
+        receivedOn: today,
+        recordedById: adminId,
+      },
+    });
+    const legacyCharge = await prisma.charge.create({
+      data: {
+        studentId: student.id,
+        levelId: level.id,
+        subjectId: null,
+        billedMonth: month,
+        type: 'SUBSCRIPTION',
+        amount: 15,
+        source: 'MONTHLY_CONFIRMATION',
+        status: 'PAID',
+      },
+    });
+    const legacyGroup = await prisma.paymentGroup.create({
+      data: {
+        studentId: student.id,
+        subjectId: subjects[0].id,
+        receivedOn: today,
+        recordedById: adminId,
+        totalAmount: 15,
+      },
+    });
+    await prisma.payment.create({
+      data: {
+        paymentGroupId: legacyGroup.id,
+        studentId: student.id,
+        chargeId: legacyCharge.id,
+        amount: 15,
+        receivedOn: today,
+        recordedById: adminId,
+      },
+    });
+
+    const report = await getMonthlyFinancialSummary(month, { page: 1, pageSize: 100 });
+    const row = report.summary.find(
+      (item) => item.levelId === level.id && item.subjectId === subjects[0].id
+    );
+    expect(row?.charged).toBe('140');
+    expect(row?.collected).toBe('140');
+  });
+
+  it('surfaces subject-unmapped legacy financial activity instead of dropping it from totals', async () => {
+    const { level, subjects } = await createStructure([`غير مصنف أ ${suffix}`, `غير مصنف ب ${suffix}`]);
+    const student = await createStudent(level.id, [subjects[0].id], `طالب رسم غير مصنف ${suffix}`);
+    const charge = await prisma.charge.create({
+      data: {
+        studentId: student.id,
+        levelId: level.id,
+        subjectId: null,
+        billedMonth: month,
+        type: 'SUBSCRIPTION',
+        amount: 47,
+        source: 'MONTHLY_CONFIRMATION',
+        status: 'PAID',
+      },
+    });
+    const group = await prisma.paymentGroup.create({
+      data: {
+        studentId: student.id,
+        subjectId: subjects[0].id,
+        receivedOn: today,
+        recordedById: adminId,
+        totalAmount: 47,
+      },
+    });
+    await prisma.payment.create({
+      data: {
+        paymentGroupId: group.id,
+        studentId: student.id,
+        chargeId: charge.id,
+        amount: 47,
+        receivedOn: today,
+        recordedById: adminId,
+      },
+    });
+
+    const report = await getMonthlyFinancialSummary(month, { page: 1, pageSize: 100 });
+    const unassigned = report.summary.find((item) => item.subjectId === null);
+    expect(Number(unassigned?.charged)).toBeGreaterThanOrEqual(47);
+    expect(Number(unassigned?.collected)).toBeGreaterThanOrEqual(47);
+    expect(Number(report.summaryTotals.charged)).toBeGreaterThanOrEqual(47);
+    expect(Number(report.summaryTotals.collected)).toBeGreaterThanOrEqual(47);
   });
 
   it('paginates and searches debtors, collections, charges, payment groups, and billing lists', async () => {

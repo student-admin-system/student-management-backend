@@ -1,6 +1,5 @@
 import prisma from '../prisma';
 import { AppError } from '../middleware/errorHandler';
-import { getStudentProfile } from './studentService';
 import { getMonthlyLessonNumber, getStudentAttendanceReport } from './attendanceService';
 import { getUnconfirmedBillingList } from './billingService';
 import { BillingMethod, ChargeStatus, ChargeType, Prisma, Role } from '@prisma/client';
@@ -57,11 +56,150 @@ function buildStudentSearchWhere(search?: string): Prisma.StudentWhereInput | nu
   return tokenClauses.length === 1 ? tokenClauses[0] : { AND: tokenClauses };
 }
 
-/**
- * FR-RPT-01: Student Statement
- */
-export async function getStudentStatement(studentId: string) {
-  return getStudentProfile(studentId);
+/** FR-RPT-01: Student Statement */
+export async function getStudentStatement(
+  studentId: string,
+  options: {
+    chargesPage?: string | number;
+    paymentsPage?: string | number;
+    attendancePage?: string | number;
+    pageSize?: string | number;
+  } = {}
+) {
+  const { page: chargesPage, pageSize } = parsePagination({
+    page: options.chargesPage,
+    pageSize: options.pageSize,
+  });
+  const { page: paymentsPage } = parsePagination({
+    page: options.paymentsPage,
+    pageSize: options.pageSize,
+  });
+  const { page: attendancePage } = parsePagination({
+    page: options.attendancePage,
+    pageSize: options.pageSize,
+  });
+
+  const student = await prisma.student.findUnique({
+    where: { id: studentId },
+    include: {
+      level: true,
+      subjectEnrollments: {
+        where: { isActive: true, endedMonth: null },
+        include: { subject: true, level: true },
+        orderBy: { subjectStudentNumber: 'asc' },
+      },
+    },
+  });
+  if (!student) {
+    throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
+  }
+
+  const [totalCharges, totalPayments, totalAttendances, charges, paymentGroups, attendances, totals] = await Promise.all([
+    prisma.charge.count({ where: { studentId } }),
+    prisma.paymentGroup.count({ where: { studentId } }),
+    prisma.attendance.count({ where: { studentId } }),
+    prisma.charge.findMany({
+      where: { studentId },
+      include: { level: true, subject: true },
+      orderBy: { createdAt: 'desc' },
+      skip: (chargesPage - 1) * pageSize,
+      take: pageSize,
+    }),
+    prisma.paymentGroup.findMany({
+      where: { studentId },
+      include: {
+        subject: true,
+        payments: { include: { charge: true } },
+        recordedBy: { select: { id: true, name: true, username: true } },
+      },
+      orderBy: { entryTimestamp: 'desc' },
+      skip: (paymentsPage - 1) * pageSize,
+      take: pageSize,
+    }),
+    prisma.attendance.findMany({
+      where: { studentId },
+      include: {
+        lesson: { include: { level: true, subject: true } },
+        recordedBy: { select: { id: true, name: true } },
+      },
+      orderBy: { entryTimestamp: 'desc' },
+      skip: (attendancePage - 1) * pageSize,
+      take: pageSize,
+    }),
+    Promise.all([
+      prisma.charge.aggregate({
+        where: { studentId, status: { not: ChargeStatus.VOIDED } },
+        _sum: { amount: true },
+      }),
+      prisma.charge.aggregate({
+        where: { studentId, status: ChargeStatus.UNPAID },
+        _sum: { amount: true },
+      }),
+      prisma.charge.aggregate({
+        where: { studentId, status: ChargeStatus.WAIVED },
+        _sum: { amount: true },
+      }),
+      prisma.paymentGroup.aggregate({
+        where: { studentId, isVoided: false },
+        _sum: { totalAmount: true },
+      }),
+    ]),
+  ]);
+  const [chargedTotal, outstandingTotal, waivedTotal, paidTotal] = totals;
+  const currentSubjects = student.subjectEnrollments.map((enrollment) => ({
+    id: enrollment.subject.id,
+    name: enrollment.subject.name,
+    subjectId: enrollment.subjectId,
+    subjectStudentNumber: enrollment.subjectStudentNumber,
+    enrollmentId: enrollment.id,
+    levelId: enrollment.levelId,
+    levelName: enrollment.level.name,
+  }));
+  const currentCombination = student.level
+    ? `${student.level.name}${currentSubjects.length ? ` - ${currentSubjects.map((item) => item.name).join(' / ')}` : ''}`
+    : null;
+  const formattedCharges = charges.map((charge) => ({
+    ...charge,
+    month: charge.billedMonth,
+    subjectName: charge.subject?.name ?? null,
+    levelName: charge.level?.name ?? null,
+  }));
+  const formattedPaymentGroups = paymentGroups.map((group) => ({
+    ...group,
+    user: group.recordedBy,
+  }));
+
+  return {
+    ...student,
+    charges: formattedCharges,
+    paymentGroups: formattedPaymentGroups,
+    attendances,
+    currentLevel: student.level,
+    currentCombination,
+    currentSubjects,
+    totals: {
+      charged: (chargedTotal._sum.amount ?? new Prisma.Decimal(0)).toString(),
+      paid: (paidTotal._sum.totalAmount ?? new Prisma.Decimal(0)).toString(),
+      waived: (waivedTotal._sum.amount ?? new Prisma.Decimal(0)).toString(),
+      outstanding: (outstandingTotal._sum.amount ?? new Prisma.Decimal(0)).toString(),
+    },
+    totalCharged: (chargedTotal._sum.amount ?? new Prisma.Decimal(0)).toString(),
+    totalPaid: (paidTotal._sum.totalAmount ?? new Prisma.Decimal(0)).toString(),
+    totalWaived: (waivedTotal._sum.amount ?? new Prisma.Decimal(0)).toString(),
+    outstandingBalance: (outstandingTotal._sum.amount ?? new Prisma.Decimal(0)).toString(),
+    chargesPagination: buildPaginatedResponse(formattedCharges, totalCharges, {
+      page: chargesPage,
+      pageSize,
+    }),
+    paymentsPagination: buildPaginatedResponse(formattedPaymentGroups, totalPayments, {
+      page: paymentsPage,
+      pageSize,
+    }),
+    attendancePagination: buildPaginatedResponse(attendances, totalAttendances, {
+      page: attendancePage,
+      pageSize,
+    }),
+  };
 }
 
 /**
@@ -385,7 +523,7 @@ export async function getAttendanceReport(
     })),
   };
 
-  if (!lesson) {
+  if (!lesson || lesson.cancelledAt) {
     return {
       ...buildPaginatedResponse([], 0, { page, pageSize }),
       pageSize,
@@ -597,10 +735,14 @@ export async function getAttendanceReport(
  * on the exact level+subject so a student enrolled in multiple subjects is
  * never double counted.
  */
-export async function getMonthlyFinancialSummary(month: string) {
+export async function getMonthlyFinancialSummary(
+  month: string,
+  options: { page?: string | number; pageSize?: string | number } = {}
+) {
   if (!isMonthValid(month)) {
     throw new AppError(400, 'INVALID_MONTH', 'Invalid month format (YYYY-MM)');
   }
+  const { page, pageSize } = parsePagination(options);
 
   // Get all level/subject offerings
   const offers = await prisma.levelSubject.findMany({
@@ -610,8 +752,23 @@ export async function getMonthlyFinancialSummary(month: string) {
     },
     orderBy: [{ level: { name: 'asc' } }, { subject: { name: 'asc' } }],
   });
+  const offersByLevel = new Map<string, number>();
+  for (const offer of offers) {
+    offersByLevel.set(offer.levelId, (offersByLevel.get(offer.levelId) ?? 0) + 1);
+  }
 
-  const summary = [];
+  const summary: Array<{
+    subjectId: string | null;
+    subjectName: string;
+    levelId: string | null;
+    levelName: string;
+    archivedStudentsCount: number;
+    studentsCount: number;
+    charged: string;
+    collected: string;
+    waived: string;
+    outstanding: string;
+  }> = [];
 
   for (const offer of offers) {
     // Students enrolled in this exact level+subject for the month
@@ -626,35 +783,25 @@ export async function getMonthlyFinancialSummary(month: string) {
     });
     const studentIds = [...new Set(enrollments.map((enrollment) => enrollment.studentId))];
 
-    if (studentIds.length === 0) {
-      summary.push({
-        subjectId: offer.subjectId,
-        subjectName: offer.subject.name,
-        levelId: offer.levelId,
-        levelName: offer.level.name,
-        archivedStudentsCount: 0,
-        studentsCount: 0,
-        charged: '0',
-        collected: '0',
-        waived: '0',
-        outstanding: '0',
-      });
-      continue;
-    }
-
-    const archivedStudentsCount = await prisma.student.count({
-      where: {
-        id: { in: studentIds },
-        deletedAt: { not: null },
-      },
-    });
+    const archivedStudentsCount = studentIds.length
+      ? await prisma.student.count({
+          where: {
+            id: { in: studentIds },
+            deletedAt: { not: null },
+          },
+        })
+      : 0;
+    const subjectChargeScope: Prisma.ChargeWhereInput =
+      offersByLevel.get(offer.levelId) === 1
+        ? { OR: [{ subjectId: offer.subjectId }, { subjectId: null }] }
+        : { subjectId: offer.subjectId };
 
     // 1. Non-voided charges billed in the month for this level+subject
     const charges = await prisma.charge.findMany({
       where: {
         billedMonth: month,
         levelId: offer.levelId,
-        subjectId: offer.subjectId,
+        ...subjectChargeScope,
         status: { not: ChargeStatus.VOIDED },
       },
     });
@@ -680,7 +827,7 @@ export async function getMonthlyFinancialSummary(month: string) {
         isVoided: false,
         charge: {
           levelId: offer.levelId,
-          subjectId: offer.subjectId,
+          ...subjectChargeScope,
         },
       },
     });
@@ -704,7 +851,88 @@ export async function getMonthlyFinancialSummary(month: string) {
     });
   }
 
-  return { month, summary };
+  const unassignedCharges = await prisma.charge.findMany({
+    where: {
+      billedMonth: month,
+      subjectId: null,
+      status: { not: ChargeStatus.VOIDED },
+    },
+    select: { id: true, levelId: true, amount: true, status: true },
+  });
+  const unassignedChargeRows = unassignedCharges.filter(
+    (charge) => !charge.levelId || offersByLevel.get(charge.levelId) !== 1
+  );
+  const unassignedPayments = await prisma.payment.findMany({
+    where: {
+      receivedOn: { startsWith: month },
+      isVoided: false,
+      charge: { subjectId: null },
+    },
+    select: {
+      amount: true,
+      charge: { select: { levelId: true } },
+    },
+  });
+  const unassignedPaymentRows = unassignedPayments.filter(
+    (payment) =>
+      !payment.charge.levelId || offersByLevel.get(payment.charge.levelId) !== 1
+  );
+  if (unassignedChargeRows.length > 0 || unassignedPaymentRows.length > 0) {
+    const charged = unassignedChargeRows.reduce(
+      (sum, charge) => sum.add(charge.amount),
+      new Prisma.Decimal(0)
+    );
+    const waived = unassignedChargeRows
+      .filter((charge) => charge.status === ChargeStatus.WAIVED)
+      .reduce((sum, charge) => sum.add(charge.amount), new Prisma.Decimal(0));
+    const outstanding = unassignedChargeRows
+      .filter((charge) => charge.status === ChargeStatus.UNPAID)
+      .reduce((sum, charge) => sum.add(charge.amount), new Prisma.Decimal(0));
+    const collected = unassignedPaymentRows.reduce(
+      (sum, payment) => sum.add(payment.amount),
+      new Prisma.Decimal(0)
+    );
+    summary.push({
+      subjectId: null,
+      subjectName: 'مادة غير محددة',
+      levelId: null,
+      levelName: 'مستوى غير محدد',
+      archivedStudentsCount: 0,
+      studentsCount: 0,
+      charged: charged.toString(),
+      collected: collected.toString(),
+      waived: waived.toString(),
+      outstanding: outstanding.toString(),
+    });
+  }
+
+  const totals = summary.reduce(
+    (result, item) => ({
+      charged: result.charged.add(item.charged),
+      collected: result.collected.add(item.collected),
+      waived: result.waived.add(item.waived),
+      outstanding: result.outstanding.add(item.outstanding),
+    }),
+    {
+      charged: new Prisma.Decimal(0),
+      collected: new Prisma.Decimal(0),
+      waived: new Prisma.Decimal(0),
+      outstanding: new Prisma.Decimal(0),
+    }
+  );
+  const total = summary.length;
+  const start = (page - 1) * pageSize;
+  return {
+    ...buildPaginatedResponse(summary.slice(start, start + pageSize), total, { page, pageSize }),
+    month,
+    summary: summary.slice(start, start + pageSize),
+    summaryTotals: {
+      charged: totals.charged.toString(),
+      collected: totals.collected.toString(),
+      waived: totals.waived.toString(),
+      outstanding: totals.outstanding.toString(),
+    },
+  };
 }
 
 /**
