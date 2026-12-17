@@ -204,7 +204,11 @@ export async function recordAttendance(data: RecordAttendanceInput) {
       },
     });
 
-    const fee = await getEffectiveFee(data.levelId, data.subjectId, lessonMonth);
+    // Resolve fee inside the transaction client so it shares the transaction connection.
+    const fee = await tx.fee.findFirst({
+      where: { levelId: data.levelId, subjectId: data.subjectId, month: { lte: lessonMonth } },
+      orderBy: { month: 'desc' },
+    });
     const perLessonFee = fee ? fee.perLessonFee : new Prisma.Decimal(0);
     const subscriptionFee = fee ? fee.subscriptionFee : new Prisma.Decimal(0);
 
@@ -430,8 +434,8 @@ export async function recordAttendance(data: RecordAttendanceInput) {
   });
 
   const [level, subject, lessonNumber] = await Promise.all([
-    prisma.level.findUnique({ where: { id: data.levelId } }),
-    prisma.subject.findUnique({ where: { id: data.subjectId } }),
+    prisma.level.findUnique({ where: { id: data.levelId }, select: { name: true } }),
+    prisma.subject.findUnique({ where: { id: data.subjectId }, select: { name: true } }),
     getMonthlyLessonNumber(data.levelId, data.subjectId, data.lessonDate),
   ]);
 
