@@ -1,4 +1,4 @@
-import prisma from '../prisma';
+import prisma, { getTenantId } from '../prisma';
 import { AppError } from '../middleware/errorHandler';
 import {
   getCairoToday,
@@ -14,8 +14,6 @@ import { buildPaginatedResponse, parsePagination } from '../utils/pagination';
 import { normalizeArabic } from '../utils/arabic';
 import {
   activeEnrollmentWhere,
-  assertStudentEnrolledInSubject,
-  getStudentLevelForMonth,
 } from './enrollmentService';
 
 // ---------------------------------------------------------------------------
@@ -36,20 +34,6 @@ export interface RecordAttendanceInput {
   billingAction?: BillingAction;
   paidForLesson?: boolean; // backwards compatibility alias for PAY_PER_LESSON
   recordedById: string;
-}
-
-/** Check if student was Active on a given date (YYYY-MM-DD). */
-async function wasStudentActiveOnDate(studentId: string, date: string): Promise<boolean> {
-  const statusEntry = await prisma.studentStatusHistory.findFirst({
-    where: {
-      studentId,
-      effectiveDate: { lte: date },
-    },
-    orderBy: { effectiveDate: 'desc' },
-  });
-
-  if (!statusEntry) return false;
-  return statusEntry.status === 'ACTIVE';
 }
 
 /** Compute dynamic sequential lesson number within the month for level+subject */
@@ -87,7 +71,8 @@ export async function recordAttendance(data: RecordAttendanceInput) {
   const lessonMonth = getMonthFromDate(data.lessonDate);
 
   // Load student
-  const student = await prisma.student.findUnique({
+  const [student, statusEntry, enrollment] = await Promise.all([
+    prisma.student.findUnique({
     where: { id: data.studentId },
     select: {
       id: true,
@@ -97,7 +82,24 @@ export async function recordAttendance(data: RecordAttendanceInput) {
       deletedAt: true,
       levelId: true,
     },
-  });
+    }),
+    prisma.studentStatusHistory.findFirst({
+      where: { studentId: data.studentId, effectiveDate: { lte: data.lessonDate } },
+      orderBy: { effectiveDate: 'desc' },
+      select: { status: true },
+    }),
+    prisma.studentSubjectEnrollment.findFirst({
+      where: {
+        studentId: data.studentId,
+        levelId: data.levelId,
+        subjectId: data.subjectId,
+        isActive: true,
+        month: { lte: lessonMonth },
+        OR: [{ endedMonth: null }, { endedMonth: { gte: lessonMonth } }],
+      },
+      select: { id: true },
+    }),
+  ]);
   if (!student) throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found');
   if (student.deletedAt) {
     throw new AppError(404, 'STUDENT_DELETED', 'لا يمكن تسجيل الحضور لطالب محذوف');
@@ -118,7 +120,7 @@ export async function recordAttendance(data: RecordAttendanceInput) {
   }
 
   // BR-20: Must have been Active on the lesson date
-  const wasActive = await wasStudentActiveOnDate(student.id, data.lessonDate);
+  const wasActive = statusEntry?.status === 'ACTIVE';
   if (!wasActive) {
     throw new AppError(
       400,
@@ -128,8 +130,7 @@ export async function recordAttendance(data: RecordAttendanceInput) {
   }
 
   // BR-13: Student must belong to the lesson's single level for that month.
-  const studentLevelId = await getStudentLevelForMonth(student.id, lessonMonth);
-  if (!studentLevelId) {
+  if (!student.levelId) {
     throw new AppError(
       400,
       'NO_COMBINATION',
@@ -137,25 +138,22 @@ export async function recordAttendance(data: RecordAttendanceInput) {
     );
   }
 
-  if (studentLevelId !== data.levelId) {
+  if (student.levelId !== data.levelId) {
     const [studentLevel, lessonLevel] = await Promise.all([
-      prisma.level.findUnique({ where: { id: studentLevelId } }),
+      prisma.level.findUnique({ where: { id: student.levelId } }),
       prisma.level.findUnique({ where: { id: data.levelId } }),
     ]);
     throw new AppError(
       400,
       'COMBINATION_MISMATCH',
-      `Student's level (${studentLevel?.name ?? studentLevelId}) does not match the lesson's level (${lessonLevel?.name ?? data.levelId})`
+      `Student's level (${studentLevel?.name ?? student.levelId}) does not match the lesson's level (${lessonLevel?.name ?? data.levelId})`
     );
   }
 
   // Multi-subject: student must be enrolled in the lesson's subject.
-  await assertStudentEnrolledInSubject(
-    student.id,
-    data.levelId,
-    data.subjectId,
-    lessonMonth
-  );
+  if (!enrollment) {
+    throw new AppError(400, 'NO_COMBINATION', 'Student is not enrolled in this subject for this month');
+  }
 
   // Find or create a lesson for any non-future date. Historical attendance
   // must not depend on a session having been pre-created.
@@ -431,16 +429,11 @@ export async function recordAttendance(data: RecordAttendanceInput) {
     };
   });
 
-  const [level, subject] = await Promise.all([
+  const [level, subject, lessonNumber] = await Promise.all([
     prisma.level.findUnique({ where: { id: data.levelId } }),
     prisma.subject.findUnique({ where: { id: data.subjectId } }),
+    getMonthlyLessonNumber(data.levelId, data.subjectId, data.lessonDate),
   ]);
-
-  const lessonNumber = await getMonthlyLessonNumber(
-    data.levelId,
-    data.subjectId,
-    data.lessonDate
-  );
 
   return {
     attendance: result.attendance,
@@ -634,52 +627,11 @@ export async function getLessonAttendance(
   const numericSearch = /^\d+$/.test(searchTerm) ? parseInt(searchTerm, 10) : null;
   const nameTokens = normalizeArabic(searchTerm).split(/\s+/).filter(Boolean);
 
-  const matchesSearch = (student: { studentNumber: number; fullName: string }) => {
-    if (!searchTerm) return true;
-    if (numericSearch !== null && student.studentNumber === numericSearch) return true;
-    const normalizedName = normalizeArabic(student.fullName);
-    return nameTokens.every(
-      (token) =>
-        normalizedName.includes(token) || student.fullName.toLowerCase().includes(token.toLowerCase())
-    );
-  };
-
   const lesson = await prisma.lesson.findUnique({
     where: { levelId_subjectId_date: { levelId, subjectId, date } },
     include: {
       level: true,
       subject: true,
-      attendances: {
-        where: { isVoided: false },
-        select: {
-          id: true,
-          studentId: true,
-          lessonId: true,
-          entryTimestamp: true,
-          student: {
-            select: {
-              id: true,
-              studentNumber: true,
-              fullName: true,
-              status: true,
-              deletedAt: true,
-            },
-          },
-          recordedBy: { select: { id: true, name: true } },
-          charges: {
-            where: { status: { not: ChargeStatus.VOIDED } },
-            select: {
-              type: true,
-              status: true,
-              payments: {
-                where: { isVoided: false },
-                select: { id: true },
-              },
-            },
-          },
-        },
-        orderBy: { entryTimestamp: 'asc' },
-      },
     },
   });
 
@@ -706,73 +658,115 @@ export async function getLessonAttendance(
 
   const lessonNumber = lesson ? await getMonthlyLessonNumber(levelId, subjectId, date) : 0;
   const lessonMonth = getMonthFromDate(date);
+  const attendanceWhere: Prisma.AttendanceWhereInput = {
+    lessonId: lesson?.id ?? '__no_lesson__',
+    isVoided: false,
+  };
+  if (numericSearch !== null || nameTokens.length > 0) {
+    attendanceWhere.student = {
+      ...(numericSearch !== null
+        ? {
+            OR: [
+              { studentNumber: numericSearch },
+              {
+                AND: nameTokens.map((token) => ({
+                  OR: [
+                    { normalizedName: { contains: token } },
+                    { fullName: { contains: token, mode: 'insensitive' as const } },
+                  ],
+                })),
+              },
+            ],
+          }
+        : {
+            AND: nameTokens.map((token) => ({
+              OR: [
+                { normalizedName: { contains: token } },
+                { fullName: { contains: token, mode: 'insensitive' as const } },
+              ],
+            })),
+          }),
+    };
+  }
 
-  const studentsWithEnrollment = await prisma.student.findMany({
-    where: {
-      deletedAt: null,
-      levelId,
-      enrollmentDate: { lte: date },
-      subjectEnrollments: {
-        some: {
-          subjectId,
-          ...activeEnrollmentWhere(lessonMonth),
+  const tenantId = getTenantId();
+  const absentBaseWhere = Prisma.sql`
+    s."tenantId" = ${tenantId}
+    AND s."deletedAt" IS NULL
+    AND s."levelId" = ${levelId}
+    AND s."enrollmentDate" <= ${date}
+    AND EXISTS (
+      SELECT 1 FROM "student_subject_enrollments" e
+      WHERE e."tenantId" = ${tenantId} AND e."studentId" = s."id"
+        AND e."levelId" = ${levelId} AND e."subjectId" = ${subjectId}
+        AND e."isActive" = TRUE AND e."month" <= ${lessonMonth}
+        AND (e."endedMonth" IS NULL OR e."endedMonth" >= ${lessonMonth})
+    )
+    AND COALESCE((
+      SELECT h."status"::text FROM "student_status_history" h
+      WHERE h."tenantId" = ${tenantId} AND h."studentId" = s."id"
+        AND h."effectiveDate" <= ${date}
+      ORDER BY h."effectiveDate" DESC LIMIT 1
+    ), s."status"::text) = 'ACTIVE'
+    ${lesson ? Prisma.sql`AND NOT EXISTS (
+      SELECT 1 FROM "attendances" a
+      WHERE a."tenantId" = ${tenantId} AND a."lessonId" = ${lesson.id}
+        AND a."studentId" = s."id" AND a."isVoided" = FALSE
+    )` : Prisma.empty}
+    ${searchTerm
+      ? numericSearch !== null
+        ? Prisma.sql`AND (s."studentNumber" = ${numericSearch} OR s."normalizedName" ILIKE ${`%${nameTokens[0] ?? ''}%`} OR (s."normalizedName" = '' AND s."fullName" ILIKE ${`%${searchTerm}%`}))`
+        : Prisma.join(nameTokens.map((token) => Prisma.sql`AND (s."normalizedName" ILIKE ${`%${token}%`} OR (s."normalizedName" = '' AND s."fullName" ILIKE ${`%${token}%`}))`), ' ')
+      : Prisma.empty}
+  `;
+
+  const [recordedTotal, pagedAttendances, allRecordedIds, absentCountRows, absentPageRows] = await Promise.all([
+    prisma.attendance.count({ where: attendanceWhere }),
+    prisma.attendance.findMany({
+      where: attendanceWhere,
+      include: {
+        student: { select: { id: true, studentNumber: true, fullName: true, status: true, deletedAt: true } },
+        recordedBy: { select: { id: true, name: true } },
+        charges: {
+          where: { status: { not: ChargeStatus.VOIDED } },
+          select: { type: true, status: true, payments: { where: { isVoided: false }, select: { id: true } } },
         },
       },
-    },
-    select: {
-      id: true,
-      studentNumber: true,
-      fullName: true,
-      status: true,
-      enrollmentDate: true,
-      statusHistories: {
-        where: { effectiveDate: { lte: date } },
-        orderBy: { effectiveDate: 'desc' },
-        take: 1,
-        select: { status: true },
-      },
-    },
-    orderBy: { studentNumber: 'asc' },
+      orderBy: { entryTimestamp: 'asc' },
+      skip: (recordedPage - 1) * pageSize,
+      take: pageSize,
+    }),
+    prisma.attendance.findMany({ where: attendanceWhere, select: { studentId: true } }),
+    prisma.$queryRaw<Array<{ total: bigint }>>`SELECT COUNT(*) AS total FROM "students" s WHERE ${absentBaseWhere}`,
+    prisma.$queryRaw<Array<{ id: string; studentNumber: number; fullName: string }>>`
+      SELECT s."id", s."studentNumber", s."fullName"
+      FROM "students" s WHERE ${absentBaseWhere}
+      ORDER BY s."studentNumber" ASC
+      OFFSET ${(absentPage - 1) * pageSize} LIMIT ${pageSize}
+    `,
+  ]);
+  const absentTotal = Number(absentCountRows[0]?.total ?? 0);
+  const absentPageIds = absentPageRows.map((student) => student.id);
+  const absentStudents = absentPageIds.length
+    ? await prisma.student.findMany({
+        where: { id: { in: absentPageIds } },
+        select: {
+          id: true,
+          studentNumber: true,
+          fullName: true,
+          billingStates: { where: { subjectId, month: lessonMonth }, select: { method: true, isConfirmed: true }, take: 1 },
+          charges: { where: { subjectId, billedMonth: lessonMonth, type: 'SUBSCRIPTION', status: ChargeStatus.WAIVED }, select: { id: true }, take: 1 },
+        },
+      })
+    : [];
+  const absentById = new Map(absentStudents.map((student) => [student.id, student]));
+  const pagedAbsentStudents = absentPageIds.flatMap((id) => {
+    const student = absentById.get(id);
+    return student ? [student] : [];
   });
 
-  const attendances = lesson?.attendances ?? [];
-  const attendedStudentIds = new Set(attendances.map((a) => a.studentId));
-
-  const absentStudents = studentsWithEnrollment.filter((s) => {
-    const latestStatus = s.statusHistories[0];
-    if ((latestStatus?.status ?? s.status) !== 'ACTIVE') return false;
-    if (compareDates(s.enrollmentDate, date) > 0) return false;
-    return !attendedStudentIds.has(s.id);
-  });
-
-  const filteredAttendances = attendances.filter((att) =>
-    matchesSearch(att.student)
-  );
-  const filteredAbsentStudents = absentStudents.filter((student) =>
-    matchesSearch(student)
-  );
-
-  const recordedStart = (recordedPage - 1) * pageSize;
-  const absentStart = (absentPage - 1) * pageSize;
-  const pagedAttendances = filteredAttendances.slice(
-    recordedStart,
-    recordedStart + pageSize
-  );
-  const pagedAbsentStudents = filteredAbsentStudents.slice(
-    absentStart,
-    absentStart + pageSize
-  );
-
-  const recordedPagination = buildPaginationMeta(
-    recordedPage,
-    pageSize,
-    filteredAttendances.length
-  );
-  const absentPagination = buildPaginationMeta(
-    absentPage,
-    pageSize,
-    filteredAbsentStudents.length
-  );
+  const recordedPagination = buildPaginationMeta(recordedPage, pageSize, recordedTotal);
+  const absentPagination = buildPaginationMeta(absentPage, pageSize, absentTotal);
 
   return {
     lesson,
@@ -783,10 +777,12 @@ export async function getLessonAttendance(
       id: s.id,
       studentNumber: s.studentNumber,
       fullName: s.fullName,
+      monthlyBillingState: s.billingStates[0] ?? null,
+      hasWaivedSubscriptionCharge: s.charges.length > 0,
     })),
-    recordedStudentIds: attendances.map((attendance) => attendance.studentId),
-    recordedTotal: filteredAttendances.length,
-    absentTotal: filteredAbsentStudents.length,
+    recordedStudentIds: allRecordedIds.map((attendance) => attendance.studentId),
+    recordedTotal,
+    absentTotal,
     pagination: recordedPagination,
     recordedPagination,
     absentPagination,

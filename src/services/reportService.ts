@@ -1,11 +1,9 @@
-import prisma from '../prisma';
-import { getTenantId } from '../prisma';
+import prisma, { getTenantId } from '../prisma';
 import { AppError } from '../middleware/errorHandler';
 import { getMonthlyLessonNumber, getStudentAttendanceReport } from './attendanceService';
 import { getUnconfirmedBillingList } from './billingService';
-import { BillingMethod, ChargeStatus, ChargeType, Prisma, Role } from '@prisma/client';
+import { BillingMethod, ChargeStatus, Prisma, Role } from '@prisma/client';
 import {
-  compareDates,
   getCairoDayBounds,
   getCairoToday,
   getCurrentMonth,
@@ -227,13 +225,7 @@ export async function getDebtorsList(
   });
 
   // Find all unpaid charges
-  const whereStudent: Prisma.StudentWhereInput = {
-    charges: {
-      some: {
-        status: ChargeStatus.UNPAID,
-      },
-    },
-  };
+  const whereStudent: Prisma.StudentWhereInput = {};
 
   const currentMonth = getCurrentMonth();
 
@@ -242,38 +234,23 @@ export async function getDebtorsList(
     whereStudent.AND = [searchWhere];
   }
 
-  // If level or subject filter provided, resolve students enrolled in that
-  // level/subject for the current month.
-  if (filters?.levelId) {
-    const rows = await prisma.$queryRaw<{ studentId: string }[]>`
-      SELECT "studentId"
-      FROM (
-        SELECT DISTINCT ON ("studentId") "studentId", "levelId"
-        FROM "student_level_history"
-        WHERE "month" <= ${currentMonth}
-          AND "tenantId" = ${getTenantId()}
-        ORDER BY "studentId", "month" DESC
-      ) sub
-      WHERE "levelId" = ${filters.levelId}
-    `;
-    whereStudent.id = { in: rows.map((r) => r.studentId) };
-  }
+  const chargeFilters = {
+    status: ChargeStatus.UNPAID,
+    ...(filters?.levelId ? { levelId: filters.levelId } : {}),
+    ...(filters?.subjectId ? { subjectId: filters.subjectId } : {}),
+  };
+  whereStudent.charges = { some: chargeFilters };
 
-  if (filters?.subjectId) {
-    const rows = await prisma.$queryRaw<{ studentId: string }[]>`
-      SELECT DISTINCT "studentId"
-      FROM "student_subject_enrollments"
-      WHERE "subjectId" = ${filters.subjectId}
-        AND "tenantId" = ${getTenantId()}
-        AND "month" <= ${currentMonth}
-        AND ("endedMonth" IS NULL OR "endedMonth" >= ${currentMonth})
-    `;
-    const subjectStudentIds = rows.map((r) => r.studentId);
-    const existing = whereStudent.id;
-    whereStudent.id =
-      existing && typeof existing === 'object' && 'in' in existing
-        ? { in: subjectStudentIds.filter((id) => (existing.in as string[]).includes(id)) }
-        : { in: subjectStudentIds };
+  if (filters?.levelId || filters?.subjectId) {
+    whereStudent.subjectEnrollments = {
+      some: {
+        isActive: true,
+        month: { lte: currentMonth },
+        OR: [{ endedMonth: null }, { endedMonth: { gte: currentMonth } }],
+        ...(filters.levelId ? { levelId: filters.levelId } : {}),
+        ...(filters.subjectId ? { subjectId: filters.subjectId } : {}),
+      },
+    };
   }
 
   const [total, students, totalOutstanding] = await Promise.all([
@@ -292,13 +269,7 @@ export async function getDebtorsList(
         },
         charges: {
           where: {
-            status: ChargeStatus.UNPAID,
-            ...(filters?.levelId || filters?.subjectId
-              ? {
-                  ...(filters.levelId ? { levelId: filters.levelId } : {}),
-                  ...(filters.subjectId ? { subjectId: filters.subjectId } : {}),
-                }
-              : {}),
+            ...chargeFilters,
           },
           include: { subject: true },
           orderBy: { billedMonth: 'asc' },
@@ -310,10 +281,8 @@ export async function getDebtorsList(
     }),
     prisma.charge.aggregate({
       where: {
-        status: ChargeStatus.UNPAID,
+        ...chargeFilters,
         student: { is: whereStudent },
-        ...(filters?.levelId ? { levelId: filters.levelId } : {}),
-        ...(filters?.subjectId ? { subjectId: filters.subjectId } : {}),
       },
       _sum: { amount: true },
     }),
@@ -485,29 +454,7 @@ export async function getAttendanceReport(
 
   const lesson = await prisma.lesson.findUnique({
     where: { levelId_subjectId_date: { levelId: options.levelId, subjectId, date } },
-    include: {
-      level: true,
-      subject: true,
-      attendances: {
-        where: { isVoided: false },
-        select: {
-          id: true,
-          studentId: true,
-          lessonId: true,
-          entryTimestamp: true,
-          student: {
-            select: {
-              id: true,
-              studentNumber: true,
-              fullName: true,
-              deletedAt: true,
-            },
-          },
-          recordedBy: { select: { id: true, name: true } },
-        },
-        orderBy: { entryTimestamp: 'asc' },
-      },
-    },
+    include: { level: true, subject: true },
   });
 
   const levelPayload = {
@@ -557,144 +504,150 @@ export async function getAttendanceReport(
 
   const lessonNumber = await getMonthlyLessonNumber(options.levelId, subjectId, date);
   const lessonMonth = getMonthFromDate(date);
+  const tenantId = getTenantId();
+  const reportRows = Prisma.sql`
+    WITH eligible AS (
+      SELECT s."id", s."studentNumber", s."fullName"
+      FROM "students" s
+      JOIN LATERAL (
+        SELECT h."status" FROM "student_status_history" h
+        WHERE h."tenantId" = ${tenantId} AND h."studentId" = s."id"
+          AND h."effectiveDate" <= ${date}
+        ORDER BY h."effectiveDate" DESC LIMIT 1
+      ) status_on_date ON status_on_date."status" = 'ACTIVE'
+      WHERE s."tenantId" = ${tenantId}
+        AND s."deletedAt" IS NULL
+        AND s."levelId" = ${options.levelId}
+        AND s."enrollmentDate" <= ${date}
+        AND EXISTS (
+          SELECT 1 FROM "student_subject_enrollments" e
+          WHERE e."tenantId" = ${tenantId} AND e."studentId" = s."id"
+            AND e."levelId" = ${options.levelId} AND e."subjectId" = ${subjectId}
+            AND e."month" <= ${lessonMonth}
+            AND (e."endedMonth" IS NULL OR e."endedMonth" >= ${lessonMonth})
+        )
+    ), report_rows AS (
+      SELECT
+        a."id"::text AS "id", s."id"::text AS "studentId",
+        s."studentNumber", s."fullName", s."deletedAt",
+        'PRESENT'::text AS "status",
+        COALESCE(billing."method"::text, recent_charge."method") AS "paymentMethod",
+        a."id"::text AS "attendanceId", a."entryTimestamp",
+        u."id"::text AS "recordedById", u."name" AS "recordedByName"
+      FROM "attendances" a
+      JOIN "students" s ON s."id" = a."studentId" AND s."tenantId" = ${tenantId}
+      LEFT JOIN "users" u ON u."id" = a."recordedById" AND u."tenantId" = ${tenantId}
+      LEFT JOIN LATERAL (
+        SELECT b."method" FROM "monthly_billing_states" b
+        WHERE b."tenantId" = ${tenantId} AND b."studentId" = s."id"
+          AND b."subjectId" = ${subjectId} AND b."month" = ${lessonMonth}
+          AND b."isConfirmed" = TRUE LIMIT 1
+      ) billing ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT CASE WHEN c."type" = 'SUBSCRIPTION' THEN 'SUBSCRIPTION' ELSE 'PER_LESSON' END AS "method"
+        FROM "charges" c
+        WHERE c."tenantId" = ${tenantId} AND c."studentId" = s."id"
+          AND c."subjectId" = ${subjectId} AND c."billedMonth" = ${lessonMonth}
+          AND c."status" <> 'VOIDED'
+        ORDER BY c."createdAt" DESC LIMIT 1
+      ) recent_charge ON billing."method" IS NULL
+      WHERE a."tenantId" = ${tenantId} AND a."lessonId" = ${lesson.id}
+        AND a."isVoided" = FALSE
 
-  const studentsWithEnrollment = await prisma.student.findMany({
-    where: {
-      deletedAt: null,
-      levelId: options.levelId,
-      enrollmentDate: { lte: date },
-      subjectEnrollments: {
-        some: {
-          subjectId,
-          month: { lte: lessonMonth },
-          OR: [{ endedMonth: null }, { endedMonth: { gte: lessonMonth } }],
-        },
-      },
-    },
-    select: {
-      id: true,
-      studentNumber: true,
-      fullName: true,
-      enrollmentDate: true,
-      statusHistories: {
-        where: { effectiveDate: { lte: date } },
-        orderBy: { effectiveDate: 'desc' },
-        take: 1,
-        select: { status: true },
-      },
-    },
-  });
+      UNION ALL
 
-  const attendedStudentIds = new Set(lesson.attendances.map((a) => a.studentId));
-  const absentStudents = studentsWithEnrollment.filter((s) => {
-    const latestStatus = s.statusHistories[0];
-    if (!latestStatus || latestStatus.status !== 'ACTIVE') return false;
-    if (compareDates(s.enrollmentDate, date) > 0) return false;
-    return !attendedStudentIds.has(s.id);
-  });
+      SELECT
+        e."id"::text AS "id", e."id"::text AS "studentId",
+        e."studentNumber", e."fullName", NULL::timestamp AS "deletedAt",
+        'ABSENT'::text AS "status",
+        COALESCE(billing."method"::text, recent_charge."method") AS "paymentMethod",
+        NULL::text AS "attendanceId", NULL::timestamp AS "entryTimestamp",
+        NULL::text AS "recordedById", NULL::text AS "recordedByName"
+      FROM eligible e
+      LEFT JOIN LATERAL (
+        SELECT b."method" FROM "monthly_billing_states" b
+        WHERE b."tenantId" = ${tenantId} AND b."studentId" = e."id"
+          AND b."subjectId" = ${subjectId} AND b."month" = ${lessonMonth}
+          AND b."isConfirmed" = TRUE LIMIT 1
+      ) billing ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT CASE WHEN c."type" = 'SUBSCRIPTION' THEN 'SUBSCRIPTION' ELSE 'PER_LESSON' END AS "method"
+        FROM "charges" c
+        WHERE c."tenantId" = ${tenantId} AND c."studentId" = e."id"
+          AND c."subjectId" = ${subjectId} AND c."billedMonth" = ${lessonMonth}
+          AND c."status" <> 'VOIDED'
+        ORDER BY c."createdAt" DESC LIMIT 1
+      ) recent_charge ON billing."method" IS NULL
+      WHERE NOT EXISTS (
+        SELECT 1 FROM "attendances" a
+        WHERE a."tenantId" = ${tenantId} AND a."lessonId" = ${lesson.id}
+          AND a."studentId" = e."id" AND a."isVoided" = FALSE
+      )
+    )
+    SELECT * FROM report_rows
+  `;
+  const reportFilter = Prisma.sql`
+    WHERE (${statusFilter} = 'ALL' OR report_rows."status" = ${statusFilter})
+      AND (${paymentMethodFilter} = 'ALL' OR report_rows."paymentMethod" = ${paymentMethodFilter})
+  `;
+  type AttendanceReportDbRow = {
+    id: string;
+    studentId: string;
+    studentNumber: number;
+    fullName: string;
+    deletedAt: Date | null;
+    status: 'PRESENT' | 'ABSENT';
+    paymentMethod: BillingMethod | null;
+    attendanceId: string | null;
+    entryTimestamp: Date | null;
+    recordedById: string | null;
+    recordedByName: string | null;
+  };
 
-  const allStudentIds = Array.from(
-    new Set([
-      ...lesson.attendances.map((a) => a.studentId),
-      ...absentStudents.map((s) => s.id),
-    ])
-  );
-
-  const billingMethodByStudent = new Map<string, BillingMethod>();
-  if (allStudentIds.length > 0) {
-    const billingStates = await prisma.monthlyBillingState.findMany({
-      where: {
-        studentId: { in: allStudentIds },
-        subjectId,
-        month: lessonMonth,
-      },
-      select: { studentId: true, method: true, isConfirmed: true },
-    });
-
-    for (const state of billingStates) {
-      if (state.isConfirmed) {
-        billingMethodByStudent.set(state.studentId, state.method);
-      }
-    }
-
-    const unresolvedIds = allStudentIds.filter((id) => !billingMethodByStudent.has(id));
-    if (unresolvedIds.length > 0) {
-      const fallbackCharges = await prisma.charge.findMany({
-        where: {
-          studentId: { in: unresolvedIds },
-          subjectId,
-          billedMonth: lessonMonth,
-          status: { not: ChargeStatus.VOIDED },
-        },
-        select: { studentId: true, type: true },
-        orderBy: { createdAt: 'desc' },
-      });
-
-      for (const charge of fallbackCharges) {
-        if (!billingMethodByStudent.has(charge.studentId)) {
-          billingMethodByStudent.set(
-            charge.studentId,
-            charge.type === ChargeType.SUBSCRIPTION
-              ? BillingMethod.SUBSCRIPTION
-              : BillingMethod.PER_LESSON
-          );
-        }
-      }
-    }
-  }
-
-  const allRows: DailyAttendanceReportRow[] = [
-    ...lesson.attendances.map((att) => {
-      const paymentMethod = billingMethodByStudent.get(att.studentId) ?? null;
-      return {
-        id: att.id,
-        studentId: att.studentId,
-        studentNumber: att.student.studentNumber,
-        fullName: att.student.fullName,
-        deletedAt: att.student.deletedAt,
-        status: 'PRESENT' as const,
-        paymentMethod,
-        billingMethod: paymentMethod,
-        attendanceId: att.id,
-        entryTimestamp: att.entryTimestamp,
-        recordedBy: att.recordedBy,
-      };
-    }),
-    ...absentStudents.map((stu) => {
-      const paymentMethod = billingMethodByStudent.get(stu.id) ?? null;
-      return {
-        id: stu.id,
-        studentId: stu.id,
-        studentNumber: stu.studentNumber,
-        fullName: stu.fullName,
-        deletedAt: null,
-        status: 'ABSENT' as const,
-        paymentMethod,
-        billingMethod: paymentMethod,
-        attendanceId: null,
-        entryTimestamp: null,
-        recordedBy: null,
-      };
-    }),
-  ].sort((a, b) => a.studentNumber - b.studentNumber);
-
-  const subscriptionCount = allRows.filter(
-    (row) => row.paymentMethod === BillingMethod.SUBSCRIPTION
-  ).length;
-  const perLessonCount = allRows.filter(
-    (row) => row.paymentMethod === BillingMethod.PER_LESSON
-  ).length;
-  const unconfirmedCount = allRows.filter((row) => row.paymentMethod === null).length;
-
-  const filteredRows = allRows.filter((row) => {
-    if (statusFilter !== 'ALL' && row.status !== statusFilter) return false;
-    if (paymentMethodFilter !== 'ALL' && row.paymentMethod !== paymentMethodFilter) return false;
-    return true;
-  });
-
-  const total = filteredRows.length;
-  const start = (page - 1) * pageSize;
-  const pagedRows = filteredRows.slice(start, start + pageSize);
+  const [summaryRows, pagedDbRows] = await Promise.all([
+    prisma.$queryRaw<Array<{
+      totalStudents: bigint;
+      presentCount: bigint;
+      absentCount: bigint;
+      subscriptionCount: bigint;
+      perLessonCount: bigint;
+      unconfirmedCount: bigint;
+      filteredTotal: bigint;
+    }>>`
+      SELECT
+        COUNT(*) AS "totalStudents",
+        COUNT(*) FILTER (WHERE report_rows."status" = 'PRESENT') AS "presentCount",
+        COUNT(*) FILTER (WHERE report_rows."status" = 'ABSENT') AS "absentCount",
+        COUNT(*) FILTER (WHERE report_rows."paymentMethod" = 'SUBSCRIPTION') AS "subscriptionCount",
+        COUNT(*) FILTER (WHERE report_rows."paymentMethod" = 'PER_LESSON') AS "perLessonCount",
+        COUNT(*) FILTER (WHERE report_rows."paymentMethod" IS NULL) AS "unconfirmedCount",
+        COUNT(*) FILTER (${reportFilter}) AS "filteredTotal"
+      FROM (${reportRows}) report_rows
+    `,
+    prisma.$queryRaw<AttendanceReportDbRow[]>`
+      SELECT report_rows.* FROM (${reportRows}) report_rows
+      ${reportFilter}
+      ORDER BY report_rows."studentNumber" ASC, report_rows."id" ASC
+      OFFSET ${(page - 1) * pageSize} LIMIT ${pageSize}
+    `,
+  ]);
+  const summaryRow = summaryRows[0];
+  const total = Number(summaryRow?.filteredTotal ?? 0);
+  const pagedRows: DailyAttendanceReportRow[] = pagedDbRows.map((row) => ({
+    id: row.id,
+    studentId: row.studentId,
+    studentNumber: row.studentNumber,
+    fullName: row.fullName,
+    deletedAt: row.deletedAt,
+    status: row.status,
+    paymentMethod: row.paymentMethod,
+    billingMethod: row.paymentMethod,
+    attendanceId: row.attendanceId,
+    entryTimestamp: row.entryTimestamp,
+    recordedBy: row.recordedById && row.recordedByName
+      ? { id: row.recordedById, name: row.recordedByName }
+      : null,
+  }));
 
   return {
     ...buildPaginatedResponse(pagedRows, total, { page, pageSize }),
@@ -720,12 +673,12 @@ export async function getAttendanceReport(
       paymentMethod: paymentMethodFilter,
     },
     summary: {
-      totalStudents: allRows.length,
-      presentCount: lesson.attendances.length,
-      absentCount: absentStudents.length,
-      subscriptionCount,
-      perLessonCount,
-      unconfirmedCount,
+      totalStudents: Number(summaryRow?.totalStudents ?? 0),
+      presentCount: Number(summaryRow?.presentCount ?? 0),
+      absentCount: Number(summaryRow?.absentCount ?? 0),
+      subscriptionCount: Number(summaryRow?.subscriptionCount ?? 0),
+      perLessonCount: Number(summaryRow?.perLessonCount ?? 0),
+      unconfirmedCount: Number(summaryRow?.unconfirmedCount ?? 0),
       filteredTotal: total,
     },
   };

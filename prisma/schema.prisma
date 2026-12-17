@@ -239,6 +239,7 @@ model Student {
   @@unique([tenantId, studentNumber])
   @@index([tenantId, normalizedName])
   @@index([tenantId, levelId])
+  @@index([tenantId, status, deletedAt, studentNumber])
   @@map("students")
 }
 
@@ -288,6 +289,7 @@ model StudentSubjectEnrollment {
   @@unique([levelId, subjectId, subjectStudentNumber])
   @@unique([tenantId, levelId, subjectId, subjectStudentNumber])
   @@index([studentId, month])
+  @@index([tenantId, levelId, subjectId, isActive, month, endedMonth])
   @@index([tenantId])
   @@map("student_subject_enrollments")
 }
@@ -303,6 +305,7 @@ model StudentStatusHistory {
 
   student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
 
+  @@index([tenantId, studentId, effectiveDate])
   @@index([tenantId])
   @@map("student_status_history")
 }
@@ -390,6 +393,7 @@ model Attendance {
   charges    Charge[]
 
   @@index([studentId, lessonId])
+  @@index([tenantId, studentId, lessonId, isVoided])
   @@index([tenantId])
   @@map("attendances")
 }

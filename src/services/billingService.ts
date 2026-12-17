@@ -1,4 +1,4 @@
-import prisma from '../prisma';
+import prisma, { getTenantId } from '../prisma';
 import { AppError } from '../middleware/errorHandler';
 import {
   getCurrentMonth,
@@ -15,10 +15,8 @@ import {
   ChargeStatus,
   ChargeType,
   Prisma,
-  StudentStatus,
 } from '@prisma/client';
 import {
-  activeEnrollmentWhere,
   assertSubjectOffered,
   getStudentLevelForMonth,
 } from './enrollmentService';
@@ -57,132 +55,120 @@ export interface BillingListOptions {
   pageSize?: string | number;
 }
 
-async function buildBillingSelectionItems(month: string): Promise<StudentBillingSelectionItem[]> {
+async function getBillingListPage(
+  month: string,
+  options: BillingListOptions,
+  unconfirmedOnly: boolean
+) {
   if (!isMonthValid(month)) {
     throw new AppError(400, 'INVALID_MONTH', 'Invalid month format (YYYY-MM)');
   }
-
+  const { page, pageSize } = parsePagination(options);
   const prevMonth = getPreviousMonth(month);
+  const search = (options.search ?? options.q ?? '').trim();
+  const tokens = normalizeArabic(search).split(/\s+/).filter(Boolean);
+  const numeric = /^\d+$/.test(search) ? Number.parseInt(search, 10) : null;
+  const tenantId = getTenantId();
 
-  const students = await prisma.student.findMany({
-    where: {
-      status: StudentStatus.ACTIVE,
-      deletedAt: null,
-      enrollmentDate: {
-        not: {
-          startsWith: month,
-        },
-      },
-      subjectEnrollments: {
-        some: activeEnrollmentWhere(month),
-      },
-    },
-    include: {
-      level: true,
-      subjectEnrollments: {
-        where: activeEnrollmentWhere(month),
-        include: { subject: true },
-        orderBy: { subjectStudentNumber: 'asc' },
-      },
-      billingStates: {
-        where: {
-          month: { in: [month, prevMonth] },
-        },
-      },
-    },
-    orderBy: { studentNumber: 'asc' },
-  });
+  const searchFilter = search && (numeric !== null || tokens.length > 0)
+    ? Prisma.sql`AND (
+        ${numeric !== null ? Prisma.sql`s."studentNumber" = ${numeric} OR` : Prisma.empty}
+        (${Prisma.join(tokens.map((token) => Prisma.sql`(
+          s."normalizedName" ILIKE ${`%${token}%`}
+          OR (s."normalizedName" = '' AND s."fullName" ILIKE ${`%${token}%`})
+          OR sub."name" ILIKE ${`%${token}%`}
+          OR lvl."name" ILIKE ${`%${token}%`}
+        )`), ' AND ')})
+      )`
+    : Prisma.empty;
 
-  if (students.length === 0) return [];
+  const fromWhere = Prisma.sql`
+    FROM "student_subject_enrollments" e
+    JOIN "students" s ON s."id" = e."studentId" AND s."tenantId" = ${tenantId}
+    JOIN "subjects" sub ON sub."id" = e."subjectId" AND sub."tenantId" = ${tenantId}
+    JOIN "levels" lvl ON lvl."id" = e."levelId" AND lvl."tenantId" = ${tenantId}
+    LEFT JOIN "monthly_billing_states" currentBilling
+      ON currentBilling."tenantId" = ${tenantId}
+      AND currentBilling."studentId" = e."studentId"
+      AND currentBilling."subjectId" = e."subjectId"
+      AND currentBilling."month" = ${month}
+    LEFT JOIN "monthly_billing_states" previousBilling
+      ON previousBilling."tenantId" = ${tenantId}
+      AND previousBilling."studentId" = e."studentId"
+      AND previousBilling."subjectId" = e."subjectId"
+      AND previousBilling."month" = ${prevMonth}
+    WHERE e."tenantId" = ${tenantId}
+      AND e."isActive" = TRUE
+      AND e."month" <= ${month}
+      AND (e."endedMonth" IS NULL OR e."endedMonth" >= ${month})
+      AND s."status" = 'ACTIVE'
+      AND s."deletedAt" IS NULL
+      AND s."enrollmentDate" NOT LIKE ${`${month}%`}
+      ${unconfirmedOnly ? Prisma.sql`AND COALESCE(currentBilling."isConfirmed", FALSE) = FALSE` : Prisma.empty}
+      ${searchFilter}
+  `;
 
-  // Attendances in the month that have not generated a charge yet, per subject.
-  const unchargedAttendances = await prisma.attendance.findMany({
-    where: {
-      studentId: { in: students.map((student) => student.id) },
-      isVoided: false,
-      lesson: {
-        date: { startsWith: month },
-      },
-      charges: {
-        none: {
-          status: { not: ChargeStatus.VOIDED },
-        },
-      },
-    },
-    select: { studentId: true, lesson: { select: { subjectId: true } } },
-  });
+  type BillingListRow = {
+    studentId: string;
+    studentNumber: number;
+    fullName: string;
+    levelId: string;
+    levelName: string;
+    subjectId: string;
+    subjectName: string;
+    suggestedMethod: BillingMethod;
+    isConfirmed: boolean;
+    confirmedMethod: BillingMethod | null;
+    unchargedAttendancesCount: number;
+  };
 
-  const unchargedCountMap = new Map<string, number>();
-  for (const attendance of unchargedAttendances) {
-    const key = `${attendance.studentId}:${attendance.lesson.subjectId}`;
-    unchargedCountMap.set(key, (unchargedCountMap.get(key) ?? 0) + 1);
-  }
-
-  const data: StudentBillingSelectionItem[] = [];
-
-  for (const student of students) {
-    for (const enrollment of student.subjectEnrollments) {
-      const currentBilling = student.billingStates.find(
-        (billing) => billing.month === month && billing.subjectId === enrollment.subjectId
-      );
-      const prevBilling = student.billingStates.find(
-        (billing) => billing.month === prevMonth && billing.subjectId === enrollment.subjectId
-      );
-
-      // BR-10.2: Last month's method is pre-filled as suggestion, default PER_LESSON
-      const suggestedMethod = prevBilling?.method ?? BillingMethod.PER_LESSON;
-      const unchargedCount =
-        unchargedCountMap.get(`${student.id}:${enrollment.subjectId}`) ?? 0;
-
-      data.push({
-        studentId: student.id,
-        studentNumber: student.studentNumber,
-        fullName: student.fullName,
-        levelId: enrollment.levelId,
-        levelName: student.level?.name ?? '',
-        subjectId: enrollment.subjectId,
-        subjectName: enrollment.subject.name,
-        suggestedMethod,
-        isConfirmed: currentBilling?.isConfirmed ?? false,
-        confirmedMethod: currentBilling?.isConfirmed ? currentBilling.method : null,
-        unchargedAttendancesCount: unchargedCount,
-        unchargedAttendanceCount: unchargedCount,
-      });
-    }
-  }
-
-  return data;
-}
-
-function matchesBillingSearch(item: StudentBillingSelectionItem, search: string): boolean {
-  const trimmed = search.trim();
-  if (!trimmed) return true;
-  if (/^\d+$/.test(trimmed) && item.studentNumber === parseInt(trimmed, 10)) return true;
-  const tokens = normalizeArabic(trimmed).split(/\s+/).filter(Boolean);
-  const haystack = normalizeArabic(`${item.fullName} ${item.subjectName} ${item.levelName}`);
-  return tokens.every((token) => haystack.includes(token));
-}
-
-function filterAndPaginateBillingItems(
-  items: StudentBillingSelectionItem[],
-  month: string,
-  options: BillingListOptions
-) {
-  const { page, pageSize } = parsePagination({
-    page: options.page,
-    pageSize: options.pageSize,
-  });
-  const search = options.search ?? options.q ?? '';
-  const filtered = search.trim()
-    ? items.filter((item) => matchesBillingSearch(item, search))
-    : items;
-  const start = (page - 1) * pageSize;
-  const paged = filtered.slice(start, start + pageSize);
+  const [countRows, data] = await Promise.all([
+    prisma.$queryRaw<Array<{ total: bigint }>>`SELECT COUNT(*) AS total ${fromWhere}`,
+    prisma.$queryRaw<BillingListRow[]>`
+      SELECT
+        e."studentId" AS "studentId",
+        s."studentNumber" AS "studentNumber",
+        s."fullName" AS "fullName",
+        e."levelId" AS "levelId",
+        lvl."name" AS "levelName",
+        e."subjectId" AS "subjectId",
+        sub."name" AS "subjectName",
+        COALESCE(previousBilling."method"::text, 'PER_LESSON') AS "suggestedMethod",
+        COALESCE(currentBilling."isConfirmed", FALSE) AS "isConfirmed",
+        CASE WHEN currentBilling."isConfirmed" THEN currentBilling."method"::text ELSE NULL END AS "confirmedMethod",
+        (
+          SELECT COUNT(*)::int
+          FROM "attendances" a
+          JOIN "lessons" lesson ON lesson."id" = a."lessonId" AND lesson."tenantId" = ${tenantId}
+          WHERE a."tenantId" = ${tenantId}
+            AND a."studentId" = e."studentId"
+            AND lesson."subjectId" = e."subjectId"
+            AND lesson."date" LIKE ${`${month}%`}
+            AND a."isVoided" = FALSE
+            AND NOT EXISTS (
+              SELECT 1 FROM "charges" charge
+              WHERE charge."tenantId" = ${tenantId}
+                AND charge."attendanceId" = a."id"
+                AND charge."status" <> 'VOIDED'
+            )
+        ) AS "unchargedAttendancesCount"
+      ${fromWhere}
+      ORDER BY s."studentNumber" ASC, e."subjectStudentNumber" ASC, e."id" ASC
+      OFFSET ${(page - 1) * pageSize}
+      LIMIT ${pageSize}
+    `,
+  ]);
+  const total = Number(countRows[0]?.total ?? 0);
+  const items: StudentBillingSelectionItem[] = data.map((item) => ({
+    ...item,
+    confirmedMethod: item.isConfirmed ? item.confirmedMethod : null,
+    unchargedAttendanceCount: item.unchargedAttendancesCount,
+  }));
 
   return {
-    ...buildPaginatedResponse(paged, filtered.length, { page, pageSize }),
+    ...buildPaginatedResponse(items, total, { page, pageSize }),
     month,
-    items: paged,
+    items,
   };
 }
 
@@ -194,17 +180,14 @@ function filterAndPaginateBillingItems(
  * Supports search and pagination (20 per page by default).
  */
 export async function getBillingSelectionList(month: string, options: BillingListOptions = {}) {
-  const items = await buildBillingSelectionItems(month);
-  return filterAndPaginateBillingItems(items, month, options);
+  return getBillingListPage(month, options, false);
 }
 
 /**
  * Get unconfirmed billing list for a month (BR-10.6, FR-RPT-06).
  */
 export async function getUnconfirmedBillingList(month: string, options: BillingListOptions = {}) {
-  const allItems = await buildBillingSelectionItems(month);
-  const unconfirmed = allItems.filter((item) => !item.isConfirmed);
-  return filterAndPaginateBillingItems(unconfirmed, month, options);
+  return getBillingListPage(month, options, true);
 }
 
 async function applyCurrentMonthBillingMethod(

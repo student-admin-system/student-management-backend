@@ -315,44 +315,6 @@ export async function registerStudent(
 // searchStudents
 // ---------------------------------------------------------------------------
 
-async function resolveStudentIdsByLevel(levelId: string, month: string): Promise<string[]> {
-  const rows = await prisma.$queryRaw<{ studentId: string }[]>`
-    SELECT "studentId"
-    FROM (
-      SELECT DISTINCT ON ("studentId") "studentId", "levelId"
-      FROM "student_level_history"
-      WHERE "month" <= ${month}
-        AND "tenantId" = ${getTenantId()}
-      ORDER BY "studentId", "month" DESC
-    ) sub
-    WHERE "levelId" = ${levelId}
-  `;
-  const withHistory = new Set(rows.map((row) => row.studentId));
-
-  const fallback = await prisma.student.findMany({
-    where: {
-      levelId,
-      deletedAt: null,
-      id: { notIn: [...withHistory] },
-    },
-    select: { id: true },
-  });
-
-  return [...withHistory, ...fallback.map((student) => student.id)];
-}
-
-async function resolveStudentIdsBySubject(subjectId: string, month: string): Promise<string[]> {
-  const rows = await prisma.$queryRaw<{ studentId: string }[]>`
-    SELECT DISTINCT "studentId"
-    FROM "student_subject_enrollments"
-    WHERE "subjectId" = ${subjectId}
-      AND "tenantId" = ${getTenantId()}
-      AND "month" <= ${month}
-      AND ("endedMonth" IS NULL OR "endedMonth" >= ${month})
-  `;
-  return rows.map((row) => row.studentId);
-}
-
 export async function searchStudents(query: SearchStudentsQuery) {
   const { page, pageSize } = parsePagination(query);
   const { q, forAttendance, status, subjectId, levelId, hasDebt, month } = query;
@@ -368,15 +330,16 @@ export async function searchStudents(query: SearchStudentsQuery) {
   }
 
   if (levelId || subjectId) {
-    let ids: string[] | null = null;
-    if (levelId) {
-      ids = await resolveStudentIdsByLevel(levelId, targetMonth);
+    if (levelId) where.levelId = levelId;
+    if (subjectId || levelId) {
+      where.subjectEnrollments = {
+        some: {
+          ...(subjectId ? { subjectId } : {}),
+          ...(levelId ? { levelId } : {}),
+          ...enrollmentCoverageWhere(targetMonth),
+        },
+      };
     }
-    if (subjectId) {
-      const subjectIds = await resolveStudentIdsBySubject(subjectId, targetMonth);
-      ids = ids ? ids.filter((id) => subjectIds.includes(id)) : subjectIds;
-    }
-    where.id = { in: ids ?? [] };
   }
 
   if (hasDebt === true) {
@@ -408,36 +371,21 @@ export async function searchStudents(query: SearchStudentsQuery) {
           { guardianPhone: { contains: phoneDigits } },
         ];
       } else {
-        // Normalize the stored name at query time too: older rows may not have
-        // had normalizedName backfilled when the multi-subject schema shipped.
+        // normalizedName is normalized on write and the query is normalized
+        // here, so match directly against the stored value rather than applying
+        // runtime SQL normalization to every row (which prevents index use).
         const normalizedTokens = normalizeArabic(trimmed)
           .split(/\s+/)
           .filter(Boolean);
         if (normalizedTokens.length > 0) {
-          const matchingStudents = await prisma.$queryRaw<Array<{ id: string }>>`
-            SELECT "id"
-            FROM "students"
-            WHERE ${Prisma.join(
-              normalizedTokens.map(
-                (token) => Prisma.sql`
-                  lower(regexp_replace(
-                    translate(COALESCE("normalizedName", '') || ' ' || "fullName", 'أإآةىـ', 'اااهي'),
-                    '[ؐ-ؚٰ]',
-                    '',
-                    'g'
-                  )) LIKE '%' || lower(${token}) || '%'
-                `
-              ),
-              ' AND '
-            )}
-              AND "tenantId" = ${getTenantId()}
-          `;
-          const existingAnd = Array.isArray(where.AND)
-            ? where.AND
-            : where.AND
-              ? [where.AND]
-              : [];
-          where.AND = [...existingAnd, { id: { in: matchingStudents.map(({ id }) => id) } }];
+          where.AND = normalizedTokens.map((token) => ({
+            OR: [
+              { normalizedName: { contains: token } },
+              // Compatibility for legacy rows not yet backfilled. New records
+              // use normalizedName and take the indexed search path above.
+              { normalizedName: '', fullName: { contains: token, mode: 'insensitive' } },
+            ],
+          }));
         }
       }
     }
