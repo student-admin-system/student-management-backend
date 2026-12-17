@@ -15,8 +15,11 @@ const genericNotFound = () => new AppError(404, 'TENANT_NOT_FOUND', 'Not found')
 const reservedSlugs = new Set(['api', 'login', 'parent', 'settings', 'students', 'attendance', 'payments', 'reports', 'subjects', 'fees', 'exams', 'admin', 'super-admin', 'health', 'favicon', 'robots', 'not-found']);
 
 async function resolveTenant(slug: string) {
-  if (!/^[a-z0-9-]+$/.test(slug) || reservedSlugs.has(slug)) throw genericNotFound();
-  const tenant = await prisma.tenant.findUnique({ where: { slug } });
+  // Express has already URL-decoded route params. Canonicalize ASCII slug case
+  // so manually copied links remain valid without broadening the slug charset.
+  const canonicalSlug = slug.toLowerCase();
+  if (!/^[a-z0-9-]+$/.test(canonicalSlug) || reservedSlugs.has(canonicalSlug)) throw genericNotFound();
+  const tenant = await prisma.tenant.findUnique({ where: { slug: canonicalSlug } });
   if (!tenant?.isActive) throw genericNotFound();
   return tenant;
 }
@@ -31,7 +34,11 @@ router.get('/legacy-target', async (_req, res, next) => {
 router.get('/:slug', async (req, res, next) => {
   try {
     const tenant = await resolveTenant(req.params.slug as string);
-    const settings = await tenantContext.run(tenant.id, () => prisma.setting.findFirst({ where: { key: 'businessName' } }));
+    // Await the Prisma thenable before leaving AsyncLocalStorage.run; returning
+    // it directly lets Prisma execute after the tenant context has been reset.
+    const settings = await tenantContext.run(tenant.id, async () =>
+      await prisma.setting.findFirst({ where: { key: 'businessName' } })
+    );
     res.json({ slug: tenant.slug, businessName: settings?.value || tenant.name });
   } catch (error) { next(error); }
 });
